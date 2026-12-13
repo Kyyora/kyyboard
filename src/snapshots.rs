@@ -27,7 +27,7 @@ impl Image {
     /// translucent overlay looks the way it would on a desktop.
     fn over_backdrop(w: i32, h: i32, bgra: &[u8]) -> Image {
         let mut rgba = Vec::with_capacity(bgra.len());
-        for (i, px) in bgra.chunks_exact(4).enumerate() {
+        for (i, px) in bgra.as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = ((i as i32 % w) as f32 / w as f32, (i as i32 / w) as f32 / h as f32);
             let bg = [58.0 + 60.0 * x + 30.0 * y, 74.0 + 20.0 * x + 10.0 * y, 96.0 - 20.0 * x + 30.0 * y];
             let a = px[3] as f32 / 255.0;
@@ -39,7 +39,7 @@ impl Image {
 
     /// Opaque BGRA (alpha byte ignored).
     fn opaque(w: i32, h: i32, bgra: &[u8]) -> Image {
-        let rgba = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let rgba = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         Image { w, h, rgba }
     }
 
@@ -51,7 +51,7 @@ impl Image {
     /// How many distinct colors appear; a blank or broken render has very few.
     fn color_count(&self) -> usize {
         let mut seen = std::collections::HashSet::new();
-        for p in self.rgba.chunks_exact(4) {
+        for p in self.rgba.as_chunks::<4>().0 {
             seen.insert([p[0], p[1], p[2]]);
         }
         seen.len()

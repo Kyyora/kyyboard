@@ -805,7 +805,7 @@ impl SettingsWindow {
             self.focus = None;
         } else if k == VK_TAB || k == VK_DOWN || k == VK_UP {
             let back = (k == VK_TAB && shift) || k == VK_UP;
-            let mut f = self.focus.map_or(if back { n } else { usize::MAX }, |f| f);
+            let mut f = self.focus.unwrap_or(if back { n } else { usize::MAX });
             for _ in 0..n {
                 f = if back { (f + n - 1) % n } else { f.wrapping_add(1) % n };
                 if self.interactive(&app.ui_ctx(), f) {
@@ -894,23 +894,19 @@ impl SettingsWindow {
                 }
                 self.invalidate();
             }
-            WM_LBUTTONUP => {
-                if self.slider.take().is_some() {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
-                    self.invalidate();
+            WM_LBUTTONUP if self.slider.take().is_some() => {
+                unsafe {
+                    let _ = ReleaseCapture();
                 }
+                self.invalidate();
             }
-            WM_SETCURSOR => {
-                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && self.hover.is_some() {
-                    unsafe {
-                        if let Ok(c) = LoadCursorW(None, IDC_HAND) {
-                            SetCursor(Some(c));
-                        }
+            WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && self.hover.is_some() => {
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(Some(c));
                     }
-                    return Some(LRESULT(1));
                 }
+                return Some(LRESULT(1));
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wparam.0 as u32;
