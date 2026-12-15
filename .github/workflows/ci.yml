@@ -1,18 +1,19 @@
 name: CI
 
+# Every push to main is checked and then published as a new version, which running copies
+# of Kyyboard download by themselves. Changes to only the docs don't make a new version.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
     paths-ignore: ["**.md", "design/**", "LICENSE"]
   pull_request:
     paths-ignore: ["**.md", "design/**", "LICENSE"]
   workflow_dispatch:
 
-# A newer push cancels the run it replaces, which saves Actions minutes.
+# A newer push to a pull request cancels the run it replaces. Releases are never cut short.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -29,22 +30,81 @@ jobs:
       - run: rustup toolchain install # version comes from rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
 
+  # Only uses GitHub's own tools and no shared cache, because people run what comes out.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: check
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
       contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - uses: softprops/action-gh-release@v2
         with:
-          files: target/release/kyyboard.exe
-          generate_release_notes: true
+          persist-credentials: false
+      - run: rustup toolchain install
+
+      - name: Pick the version # 0.2.0 in Cargo.toml and run 7 make 0.2.7
+        run: |
+          base=$(sed -n 's/^version = "\(.*\)\..*"$/\1/p' Cargo.toml | head -1)
+          echo "KYYBOARD_VERSION=$base.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+
+      - run: cargo build --release --locked
+
+      - name: Check that it starts, and describe it
+        run: |
+          mkdir out && cp target/release/kyyboard.exe out/
+          ./out/kyyboard.exe --self-test
+          hash=$(sha256sum out/kyyboard.exe | cut -d' ' -f1)
+          printf 'version = "%s"\nsha256 = "%s"\n' "$KYYBOARD_VERSION" "${hash#\\}" | tee out/latest.toml
+
+      - name: Publish
+        run: |
+          gh release create "v$KYYBOARD_VERSION" out/kyyboard.exe out/latest.toml \
+            --target "$GITHUB_SHA" --title "Kyyboard $KYYBOARD_VERSION" --generate-notes --latest
+
+      - name: Remove all but the newest 5 releases
+        run: |
+          gh release list --limit 100 --json tagName --jq '.[5:][].tagName' | tr -d '\r' |
+            while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
+
+  # Starts the previous release for real and lets it update itself to the one just published.
+  rehearsal:
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: The previous version updates itself and cleans up
+        shell: pwsh
+        run: |
+          $tags = @(gh release list --limit 2 --json tagName --jq '.[].tagName')
+          if ($tags.Count -lt 2) { "No earlier release to update from."; exit 0 }
+          $dir = New-Item -ItemType Directory app
+          $exe = "$dir\kyyboard.exe"
+          gh release download $tags[1] --pattern kyyboard.exe --dir $dir
+          gh release download $tags[0] --pattern latest.toml --dir .
+          $wanted = (Select-String 'sha256 = "(.*)"' latest.toml).Matches.Groups[1].Value
+          # Without settings, the first start would open the settings window, and it doesn't restart then.
+          New-Item -ItemType File -Force "$env:APPDATA\Kyyboard\settings.toml" | Out-Null
+          "Updating $($tags[1]) to $($tags[0])"
+          $old = Start-Process $exe --autostart -PassThru
+          foreach ($i in 1..60) {
+            Start-Sleep 3
+            $files = (Get-ChildItem $dir).Name -join ', '
+            $running = @(Get-Process kyyboard* -ErrorAction Ignore)
+            "$($i * 3) s: $files; running: $($running.Id -join ', ')"
+            if ($files -eq 'kyyboard.exe' -and $running.Count -eq 1 -and $running[0].Id -ne $old.Id -and
+                (Get-FileHash $exe).Hash -eq $wanted) { "Updated."; Stop-Process $running; exit 0 }
+          }
+          throw "It did not update itself."

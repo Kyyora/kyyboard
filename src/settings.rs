@@ -1,12 +1,15 @@
 //! User settings, stored as TOML in `%APPDATA%\Kyyboard\settings.toml`.
 
+use crate::colors::{CLASSIC, Scheme};
+use crate::keyboard::{self, KEYS, Kind};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// A setting with a fixed list of choices, shown as a segmented control.
 macro_rules! choice {
     ($name:ident { $($variant:ident => $label:literal),+ $(,)? } default $default:ident) => {
-        #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
         #[serde(rename_all = "kebab-case")]
         pub enum $name { $($variant),+ }
         impl Default for $name {
@@ -23,10 +26,15 @@ macro_rules! choice {
 
 choice!(Theme { System => "System", Dark => "Dark", Light => "Light" } default System);
 choice!(Glass { Frosted => "Frosted", Tinted => "Tinted", Solid => "Solid" } default Frosted);
-choice!(LegendStyle { Corner => "Corner", Subtitle => "Subtitle", Watermark => "Watermark" } default Corner);
+choice!(Style { Panel => "Panel", Keys => "Floating keys", Letters => "Letters only" } default Panel);
+choice!(Weight { Light => "Light", Regular => "Regular", Bold => "Bold" } default Regular);
+choice!(Font { Segoe => "Standard", Bahnschrift => "Bahnschrift", Consolas => "Consolas", Georgia => "Georgia" } default Segoe);
+choice!(KeyShow { Shown => "Everything", Big => "Large letter only", Blank => "No letters", Hidden => "Hidden" } default Shown);
+choice!(CursorEffect { Off => "Nothing", Circle => "See-through circle", Fade => "Fade", Move => "Move away" } default Off);
+choice!(LegendStyle { Corner => "In the corner", Subtitle => "Below", Watermark => "Behind" } default Corner);
 choice!(Hint { Clear => "Clear", Faint => "Faint", Off => "Off" } default Faint);
-choice!(IdleMode { Ghost => "Ghost", Hide => "Hide", Stay => "Stay" } default Ghost);
-choice!(MonitorMode { Primary => "Primary", Active => "Follow active" } default Primary);
+choice!(IdleMode { Ghost => "Fade", Hide => "Hide", Stay => "Stay" } default Ghost);
+choice!(MonitorMode { Primary => "Main screen", Active => "Where I work" } default Primary);
 choice!(MouseTyping { Off => "Off", Click => "Click", Hover => "Hover" } default Off);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -51,22 +59,42 @@ impl Default for Hotkey {
 pub struct Settings {
     /// Master switch, also toggled by the shortcut.
     pub enabled: bool,
+    /// Keep showing in languages without a layout of their own: large letters follow the
+    /// typed language, small ones show the language being learned.
+    pub follow: bool,
     pub hotkey: Hotkey,
+    /// Holding Ctrl + Alt makes the overlay movable and resizable.
+    pub hold_to_adjust: bool,
 
+    pub style: Style,
     pub theme: Theme,
     pub glass: Glass,
     /// Overall opacity when fully shown, 0.4 ..= 1.0.
     pub opacity: f32,
     /// Size of one letter key in DIPs (at 100% scaling).
     pub key_size: f32,
+    /// Key width relative to its height.
+    pub key_width: f32,
+    /// Gap between keys and corner rounding, as a fraction of the key size.
+    pub spacing: f32,
+    pub roundness: f32,
+
+    /// Name of the color preset.
+    pub colors: String,
+    pub my_colors: Vec<Scheme>,
 
     pub legend_style: LegendStyle,
     pub english_hint: Hint,
+    /// Letter sizes relative to the normal ones.
+    pub letter_size: f32,
+    pub small_size: f32,
+    pub letter_weight: Weight,
+    pub letter_font: Font,
     pub tricky_dots: bool,
     pub finger_zones: bool,
     pub home_markers: bool,
-    /// Bit set of `keyboard::Extra`.
-    pub extra_keys: u8,
+    /// Keys that differ from how they normally show, by W3C code.
+    pub keys: BTreeMap<String, KeyShow>,
 
     pub idle: IdleMode,
     pub idle_delay: f32,
@@ -75,42 +103,83 @@ pub struct Settings {
     /// Overlay center as a fraction of the monitor's work area. `None` = bottom center.
     pub position: Option<[f32; 2]>,
 
+    /// What the overlay does when the mouse pointer reaches it.
+    pub cursor_effect: CursorEffect,
+    /// Radius of the see-through circle in DIPs.
+    pub circle_size: f32,
+    /// How much of the overlay disappears: 1 = all of it.
+    pub clearness: f32,
     pub mouse_typing: MouseTyping,
     pub hover_delay_ms: u32,
 
     pub game_hide_idle: bool,
     pub game_hide_always: bool,
+
+    /// Look for new versions and install them when nobody is at the keyboard.
+    pub auto_update: bool,
+
+    /// Zoom of the settings window. `None` = picked from the screen size.
+    pub ui_zoom: Option<f32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             enabled: true,
+            follow: false,
             hotkey: Hotkey::default(),
+            hold_to_adjust: true,
+            style: Style::default(),
             theme: Theme::default(),
             glass: Glass::default(),
             opacity: 1.0,
             key_size: 48.0,
+            key_width: 1.0,
+            spacing: 0.095,
+            roundness: 0.2,
+            colors: CLASSIC.into(),
+            my_colors: Vec::new(),
             legend_style: LegendStyle::default(),
             english_hint: Hint::default(),
+            letter_size: 1.0,
+            small_size: 1.0,
+            letter_weight: Weight::default(),
+            letter_font: Font::default(),
             tricky_dots: true,
             finger_zones: false,
             home_markers: true,
-            extra_keys: 0,
+            keys: BTreeMap::new(),
             idle: IdleMode::default(),
             idle_delay: 4.0,
             ghost_opacity: 0.2,
             monitor: MonitorMode::default(),
             position: None,
+            cursor_effect: CursorEffect::default(),
+            circle_size: 170.0,
+            clearness: 0.95,
             mouse_typing: MouseTyping::default(),
             hover_delay_ms: 500,
             game_hide_idle: true,
             game_hide_always: false,
+            auto_update: true,
+            ui_zoom: None,
         }
     }
 }
 
-pub const KEY_SIZE_RANGE: (f32, f32) = (28.0, 80.0);
+pub const KEY_SIZE_RANGE: (f32, f32) = (24.0, 110.0);
+pub const KEY_WIDTH_RANGE: (f32, f32) = (0.7, 1.8);
+pub const SPACING_RANGE: (f32, f32) = (0.0, 0.3);
+pub const LETTER_RANGE: (f32, f32) = (0.7, 1.5);
+pub const CIRCLE_RANGE: (f32, f32) = (60.0, 400.0);
+pub const ZOOM_RANGE: (f32, f32) = (0.8, 2.5);
+
+/// Keys that only repeat what a typist knows anyway start out hidden, and so do all the
+/// keys without letters in the styles that are meant to cover as little as possible.
+pub fn default_show(style: Style, i: usize) -> KeyShow {
+    let hidden = KEYS[i].optional || (style != Style::Panel && KEYS[i].kind != Kind::Char);
+    if hidden { KeyShow::Hidden } else { KeyShow::Shown }
+}
 
 impl Settings {
     /// Keeps every value inside its valid range.
@@ -119,10 +188,22 @@ impl Settings {
         let d = Settings::default();
         self.opacity = finite(self.opacity, d.opacity).clamp(0.4, 1.0);
         self.key_size = finite(self.key_size, d.key_size).clamp(KEY_SIZE_RANGE.0, KEY_SIZE_RANGE.1);
+        self.key_width = finite(self.key_width, d.key_width).clamp(KEY_WIDTH_RANGE.0, KEY_WIDTH_RANGE.1);
+        self.ui_zoom = self.ui_zoom.filter(|z| z.is_finite()).map(|z| z.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
         self.idle_delay = finite(self.idle_delay, d.idle_delay).clamp(1.0, 30.0);
         self.ghost_opacity = finite(self.ghost_opacity, d.ghost_opacity).clamp(0.05, 0.6);
         self.hover_delay_ms = self.hover_delay_ms.clamp(150, 2000);
-        self.extra_keys &= 0x3F;
+        self.roundness = finite(self.roundness, d.roundness).clamp(0.0, 0.5);
+        self.spacing = finite(self.spacing, d.spacing).clamp(SPACING_RANGE.0, SPACING_RANGE.1);
+        self.letter_size = finite(self.letter_size, 1.0).clamp(LETTER_RANGE.0, LETTER_RANGE.1);
+        self.small_size = finite(self.small_size, 1.0).clamp(LETTER_RANGE.0, LETTER_RANGE.1);
+        self.circle_size = finite(self.circle_size, d.circle_size).clamp(CIRCLE_RANGE.0, CIRCLE_RANGE.1);
+        self.clearness = finite(self.clearness, d.clearness).clamp(0.3, 1.0);
+        self.keys.retain(|code, _| keyboard::index_of_code(code).is_some());
+        self.my_colors.retain(|c| !c.name.is_empty());
+        if self.colors != CLASSIC && self.scheme().is_none() {
+            self.colors = CLASSIC.into();
+        }
         if let Some([x, y]) = self.position
             && !(x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y))
         {
@@ -133,8 +214,34 @@ impl Settings {
         }
     }
 
-    pub fn has_extra(&self, e: crate::keyboard::Extra) -> bool {
-        self.extra_keys & e as u8 != 0
+    pub fn key_show(&self, i: usize) -> KeyShow {
+        self.keys.get(KEYS[i].code).copied().unwrap_or_else(|| default_show(self.style, i))
+    }
+
+    pub fn set_key_show(&mut self, i: usize, show: KeyShow) {
+        if show == default_show(self.style, i) {
+            self.keys.remove(KEYS[i].code);
+        } else {
+            self.keys.insert(KEYS[i].code.into(), show);
+        }
+    }
+
+    /// The chosen color preset, unless it is Classic.
+    pub fn scheme(&self) -> Option<Scheme> {
+        self.my_colors
+            .iter()
+            .find(|s| s.name == self.colors)
+            .cloned()
+            .or_else(|| crate::colors::built_in().into_iter().find(|s| s.name == self.colors))
+    }
+
+    pub fn my_scheme_mut(&mut self) -> Option<&mut Scheme> {
+        self.my_colors.iter_mut().find(|s| s.name == self.colors)
+    }
+
+    /// Whether a preset name is already in use.
+    pub fn scheme_exists(&self, name: &str) -> bool {
+        name == CLASSIC || self.my_colors.iter().any(|s| s.name == name) || crate::colors::built_in().iter().any(|s| s.name == name)
     }
 }
 
@@ -174,6 +281,12 @@ impl Store {
             _ => Settings::default(),
         };
         (store, settings)
+    }
+
+    /// Settings that are never read from or written to disk. Used by tests.
+    #[cfg(test)]
+    pub fn in_memory() -> Store {
+        Store { path: None, first_run: false, load_error: None }
     }
 
     /// Writes atomically: a temp file is written, then renamed over the old one.

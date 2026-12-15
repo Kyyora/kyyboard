@@ -1,7 +1,7 @@
 //! Colors for the overlay and the settings window, in dark and light variants.
 
 use crate::gfx::{Color, rgb};
-use crate::settings::{Glass, Theme};
+use crate::settings::{Glass, Settings, Style, Theme};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::w;
 
@@ -23,6 +23,8 @@ pub struct Overlay {
     pub accent: Color,
     pub tricky: Color,
     pub home: Color,
+    /// The letter colors belong to the languages, not to the large and the small letter.
+    pub by_language: bool,
 }
 
 pub const FINGERS: [u32; 8] = [0xF472B6, 0xFB923C, 0xFACC15, 0x4ADE80, 0x2DD4BF, 0x60A5FA, 0xA78BFA, 0xE879F9];
@@ -53,13 +55,45 @@ pub fn is_light(theme: Theme) -> bool {
 }
 
 impl Overlay {
-    pub fn new(light: bool, glass: Glass) -> Overlay {
-        // How opaque the panel is depends on whether the background is blurred.
-        let panel_alpha = match glass {
-            Glass::Frosted => 1.0,
-            Glass::Tinted => 1.55,
-            Glass::Solid => 0.0,
-        };
+    /// `blurred`: the window behind shows through as frosted glass, so the panel can be thin.
+    pub fn new(s: &Settings, light: bool, blurred: bool) -> Overlay {
+        let scheme = s.scheme();
+        let light = scheme.as_ref().map_or(light, |c| c.is_light());
+        let mut pal = Overlay::classic(light, s.glass, blurred);
+        let solid = s.glass == Glass::Solid;
+        if let Some(c) = &scheme {
+            let keys = if solid { 1.0 } else { 0.8 };
+            pal.panel = c.background.color(if solid { 1.0 } else { pal.panel.a });
+            pal.key_top = c.keys.color(keys);
+            pal.key_bottom = c.keys.color(keys * 0.88);
+            pal.special = c.keys.color(keys * 0.45);
+            pal.primary = c.learning.color(1.0);
+            pal.hint = c.known.color(1.0);
+            pal.special_text = c.known.color(0.6);
+            pal.accent = c.highlight.color(1.0);
+            pal.down = c.highlight.color(0.28);
+            pal.hover = c.highlight.color(0.12);
+            pal.tricky = c.highlight.color(1.0);
+            pal.home = c.highlight.color(0.6);
+            pal.by_language = true;
+        }
+        match s.style {
+            Style::Panel => {}
+            Style::Keys => {
+                let body = scheme.map_or(if light { rgb(0xFFFFFF, 1.0) } else { rgb(0x18181C, 1.0) }, |c| c.keys.color(1.0));
+                pal.key_top = body.alpha(0.84);
+                pal.key_bottom = body.alpha(0.76);
+                pal.special = pal.key_bottom;
+                pal.key_border = if light { rgb(0x000000, 0.14) } else { rgb(0xFFFFFF, 0.14) };
+                pal.special_text = pal.special_text.alpha(1.5).with_max(1.0);
+            }
+            Style::Letters => pal.special_text = pal.hint,
+        }
+        pal
+    }
+
+    fn classic(light: bool, glass: Glass, blurred: bool) -> Overlay {
+        let panel_alpha = if blurred { 1.0 } else { 1.55 };
         if light {
             let base = rgb(0xF8F8FA, 0.6);
             Overlay {
@@ -80,6 +114,7 @@ impl Overlay {
                 accent: rgb(0x2563EB, 1.0),
                 tricky: rgb(0xC27A12, 1.0),
                 home: rgb(0x000000, 0.35),
+                by_language: false,
             }
         } else {
             let base = rgb(0x101013, 0.56);
@@ -101,6 +136,7 @@ impl Overlay {
                 accent: rgb(0x8AB4F8, 1.0),
                 tricky: rgb(0xE9B562, 1.0),
                 home: rgb(0xFFFFFF, 0.4),
+                by_language: false,
             }
         }
     }
@@ -108,53 +144,66 @@ impl Overlay {
 
 pub struct Ui {
     pub bg: Color,
-    pub sidebar: Color,
+    pub card: Color,
     pub text: Color,
     pub muted: Color,
     pub faint: Color,
     pub line: Color,
     pub control: Color,
-    pub control_border: Color,
+    /// The chosen part of a control.
+    pub raised: Color,
+    pub track: Color,
     pub hover: Color,
     pub selected: Color,
     pub accent: Color,
-    pub on_accent: Color,
+    pub good: Color,
     pub warning: Color,
+    pub preview_top: Color,
+    pub preview_bottom: Color,
+    pub preview_ink: Color,
 }
 
 impl Ui {
     pub fn new(light: bool) -> Ui {
         if light {
             Ui {
-                bg: rgb(0xFAFAFB, 1.0),
-                sidebar: rgb(0xF1F1F3, 1.0),
+                bg: rgb(0xF3F3F6, 1.0),
+                card: rgb(0xFFFFFF, 1.0),
                 text: rgb(0x18181B, 1.0),
                 muted: rgb(0x5B5B63, 1.0),
                 faint: rgb(0x8B8B93, 1.0),
-                line: rgb(0x000000, 0.07),
-                control: rgb(0xFFFFFF, 1.0),
-                control_border: rgb(0x000000, 0.12),
+                line: rgb(0x000000, 0.08),
+                control: rgb(0xEEEEF1, 1.0),
+                raised: rgb(0xFFFFFF, 1.0),
+                track: rgb(0xD9D9DF, 1.0),
                 hover: rgb(0x000000, 0.045),
-                selected: rgb(0x000000, 0.075),
+                selected: rgb(0x000000, 0.07),
                 accent: rgb(0x2563EB, 1.0),
-                on_accent: rgb(0xFFFFFF, 1.0),
+                good: rgb(0x16A34A, 1.0),
                 warning: rgb(0xB45309, 1.0),
+                preview_top: rgb(0xDCE3EE, 1.0),
+                preview_bottom: rgb(0xCBD2E0, 1.0),
+                preview_ink: rgb(0x3B4254, 0.22),
             }
         } else {
             Ui {
-                bg: rgb(0x17181C, 1.0),
-                sidebar: rgb(0x111215, 1.0),
-                text: rgb(0xE8E8EA, 1.0),
-                muted: rgb(0x9A9AA3, 1.0),
-                faint: rgb(0x6B6B73, 1.0),
+                bg: rgb(0x131417, 1.0),
+                card: rgb(0x1B1C20, 1.0),
+                text: rgb(0xECECEE, 1.0),
+                muted: rgb(0xA0A0A9, 1.0),
+                faint: rgb(0x6F6F78, 1.0),
                 line: rgb(0xFFFFFF, 0.07),
-                control: rgb(0x1F2025, 1.0),
-                control_border: rgb(0xFFFFFF, 0.1),
+                control: rgb(0x26272D, 1.0),
+                raised: rgb(0x3A3C44, 1.0),
+                track: rgb(0x3A3C44, 1.0),
                 hover: rgb(0xFFFFFF, 0.05),
-                selected: rgb(0xFFFFFF, 0.085),
-                accent: rgb(0x8AB4F8, 1.0),
-                on_accent: rgb(0x0E0F12, 1.0),
+                selected: rgb(0xFFFFFF, 0.08),
+                accent: rgb(0x5B8DEF, 1.0),
+                good: rgb(0x4ADE80, 1.0),
                 warning: rgb(0xE9B562, 1.0),
+                preview_top: rgb(0x3A4254, 1.0),
+                preview_bottom: rgb(0x2B3040, 1.0),
+                preview_ink: rgb(0xFFFFFF, 0.2),
             }
         }
     }

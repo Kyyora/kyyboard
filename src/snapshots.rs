@@ -7,13 +7,17 @@
 //! To look at the pictures, set `KYYBOARD_SNAPSHOTS` to a folder before `cargo test`:
 //! every image is then also saved there as a PNG.
 
+use crate::board::{Shape, View};
+use crate::colors;
 use crate::gfx::Gfx;
-use crate::keyboard::{self, KEYS};
-use crate::layouts::Layouts;
-use crate::overlay::{Overlay, View};
-use crate::settings::{Glass, LegendStyle, Settings};
+use crate::keyboard;
+use crate::layouts::{Layout, Layouts};
+use crate::overlay::{Circle, Overlay};
+use crate::pages::{self, UiCtx};
+use crate::settings::{CursorEffect, Font, Glass, KeyShow, LegendStyle, Settings, Style, Weight};
 use crate::theme;
-use crate::ui::{SettingsWindow, UiCtx};
+use crate::ui::SettingsWindow;
+use crate::update::Status;
 
 /// Straight-alpha RGBA image.
 struct Image {
@@ -41,11 +45,6 @@ impl Image {
     fn opaque(w: i32, h: i32, bgra: &[u8]) -> Image {
         let rgba = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         Image { w, h, rgba }
-    }
-
-    fn pixel(&self, x: i32, y: i32) -> [u8; 4] {
-        let i = ((y * self.w + x) * 4) as usize;
-        self.rgba[i..i + 4].try_into().unwrap()
     }
 
     /// How many distinct colors appear; a blank or broken render has very few.
@@ -123,20 +122,27 @@ fn layouts() -> Layouts {
     l
 }
 
+#[derive(Default)]
 struct Case {
     name: String,
     light: bool,
-    glass: Glass,
-    style: LegendStyle,
+    settings: Settings,
     shift: bool,
     press: Option<&'static str>,
+    swapped: bool,
+    editing: bool,
+    circle: Option<Circle>,
+}
+
+fn bytes(pixels: &[u32]) -> Vec<u8> {
+    pixels.iter().flat_map(|p| p.to_le_bytes()).collect()
 }
 
 fn render_overlay(gfx: &Gfx, layouts: &Layouts, case: &Case, dpi: u32) -> Image {
-    let settings = Settings { glass: case.glass, legend_style: case.style, ..Settings::default() };
-    let pal = theme::Overlay::new(case.light, case.glass);
+    let settings = &case.settings;
+    let pal = theme::Overlay::new(settings, case.light, settings.glass == Glass::Frosted && case.circle.is_none());
     let mut ov = Overlay::offscreen(gfx).unwrap();
-    ov.set_scale(settings.key_size, dpi).unwrap();
+    ov.set_scale(settings.key_size, &Shape::new(settings), dpi).unwrap();
     let mut dwell = None;
     if let Some(code) = case.press {
         let i = keyboard::index_of_code(code).unwrap();
@@ -144,10 +150,18 @@ fn render_overlay(gfx: &Gfx, layouts: &Layouts, case: &Case, dpi: u32) -> Image 
         ov.hover = Some(i);
         dwell = Some(0.6);
     }
-    let view = View { layout: &layouts.list[0], shift: case.shift, caps: false, latched: &[], arrange: false, dwell };
-    ov.render(gfx, &settings, &view, &pal);
-    let c = ov.canvas();
-    Image::over_backdrop(c.w, c.h, &c.pixels())
+    let us = Layout::us();
+    let press = ov.press_amounts();
+    let (main, hint) = if case.swapped { (&us, &layouts.list[0]) } else { (&layouts.list[0], &us) };
+    ov.set_see_through(1.0, case.circle);
+    let view =
+        View { main, hint, swapped: case.swapped, shift: case.shift, caps: false, latched: &[], hover: ov.hover, dwell, press: &press };
+    if case.editing {
+        ov.editing = Some("Drag to move  ·  Pull an edge to resize  ·  Let go when done");
+    }
+    ov.render(gfx, settings, &view, &pal, None);
+    let p = ov.picture();
+    Image::over_backdrop(p.w, p.h, &bytes(p.pixels()))
 }
 
 #[test]
@@ -156,34 +170,59 @@ fn overlay_renders_every_style() {
     let layouts = layouts();
     let mut cases = Vec::new();
     for light in [false, true] {
-        for (si, style) in [LegendStyle::Corner, LegendStyle::Subtitle, LegendStyle::Watermark].into_iter().enumerate() {
+        let theme = if light { "light" } else { "dark" };
+        for (name, legend_style) in [("corner", LegendStyle::Corner), ("below", LegendStyle::Subtitle), ("behind", LegendStyle::Watermark)]
+        {
             for shift in [false, true] {
-                let theme = if light { "light" } else { "dark" };
-                cases.push(Case {
-                    name: format!("overlay-{theme}-{}-{}", LegendStyle::LABELS[si].to_lowercase(), if shift { "shift" } else { "plain" }),
-                    light,
-                    glass: Glass::Frosted,
-                    style,
-                    shift,
-                    press: None,
-                });
+                let name = format!("overlay-{theme}-{name}{}", if shift { "-shift" } else { "" });
+                cases.push(Case { name, light, shift, settings: Settings { legend_style, ..Settings::default() }, ..Case::default() });
             }
         }
-        cases.push(Case {
-            name: format!("overlay-{}-solid-pressed", if light { "light" } else { "dark" }),
-            light,
-            glass: Glass::Solid,
-            style: LegendStyle::Corner,
-            shift: false,
-            press: Some("KeyJ"),
-        });
+        for (name, style) in [("keys", Style::Keys), ("letters", Style::Letters)] {
+            let settings = Settings { style, ..Settings::default() };
+            cases.push(Case { name: format!("overlay-{theme}-style-{name}"), light, settings, press: Some("KeyJ"), ..Case::default() });
+        }
+        let settings = Settings { glass: Glass::Solid, ..Settings::default() };
+        cases.push(Case { name: format!("overlay-{theme}-solid-pressed"), light, settings, press: Some("KeyJ"), ..Case::default() });
+        let circle = Some(Circle { x: 420.0, y: 130.0, radius: 170.0, strength: 0.95 });
+        cases.push(Case { name: format!("overlay-{theme}-circle"), light, circle, ..Case::default() });
     }
+    for scheme in colors::built_in() {
+        let settings = Settings { colors: scheme.name.clone(), ..Settings::default() };
+        cases.push(Case { name: format!("overlay-colors-{}", scheme.name.to_lowercase()), settings, ..Case::default() });
+    }
+    let mut case = |name: &str, settings: Settings| cases.push(Case { name: name.into(), settings, ..Case::default() });
+    let mut few = Settings { colors: "Amber".into(), ..Settings::default() };
+    few.set_key_show(keyboard::index_of_code("Space").unwrap(), KeyShow::Hidden);
+    (0..14).for_each(|i| few.set_key_show(i, KeyShow::Hidden));
+    (15..20).for_each(|i| few.set_key_show(i, KeyShow::Blank));
+    (29..34).for_each(|i| few.set_key_show(i, KeyShow::Big));
+    case("overlay-few-keys", few);
+    case(
+        "overlay-custom",
+        Settings {
+            spacing: 0.02,
+            roundness: 0.5,
+            letter_size: 1.4,
+            small_size: 1.3,
+            letter_weight: Weight::Bold,
+            letter_font: Font::Georgia,
+            ..Settings::default()
+        },
+    );
+    case("overlay-letters-ocean", Settings { style: Style::Letters, colors: "Ocean".into(), ..Settings::default() });
+    let below = Settings { legend_style: LegendStyle::Subtitle, colors: "Ocean".into(), ..Settings::default() };
+    cases.push(Case { name: "overlay-dark-swapped".into(), swapped: true, settings: below, ..Case::default() });
+    let wide = Settings { key_width: 1.5, ..Settings::default() };
+    cases.push(Case { name: "overlay-dark-wide-editing".into(), editing: true, settings: wide, ..Case::default() });
+    let narrow = Settings { key_width: 0.7, ..Settings::default() };
+    cases.push(Case { name: "overlay-light-narrow".into(), light: true, settings: narrow, ..Case::default() });
 
     for case in &cases {
         let img = render_overlay(&gfx, &layouts, case, 96);
         img.save(&case.name);
         // The panel covers the whole bitmap, with rounded corners showing the backdrop.
-        assert!(img.w > 600 && img.h > 200, "{}: unexpected size {}x{}", case.name, img.w, img.h);
+        assert!(img.w > 500 && img.h > 150, "{}: unexpected size {}x{}", case.name, img.w, img.h);
         assert!(img.color_count() > 200, "{}: looks blank ({} colors)", case.name, img.color_count());
     }
 }
@@ -192,14 +231,8 @@ fn overlay_renders_every_style() {
 fn overlay_scales_with_dpi() {
     let gfx = Gfx::new().unwrap();
     let layouts = layouts();
-    let case = Case {
-        name: "overlay-dark-150pct".into(),
-        light: false,
-        glass: Glass::Tinted,
-        style: LegendStyle::Corner,
-        shift: false,
-        press: None,
-    };
+    let settings = Settings { glass: Glass::Tinted, ..Settings::default() };
+    let case = Case { name: "overlay-dark-150pct".into(), settings, ..Case::default() };
     let small = render_overlay(&gfx, &layouts, &case, 96);
     let big = render_overlay(&gfx, &layouts, &case, 144);
     big.save(&case.name);
@@ -207,73 +240,81 @@ fn overlay_scales_with_dpi() {
     assert!((ratio - 1.5).abs() < 0.03, "width ratio {ratio}");
 }
 
+/// Redrawing single keys must give exactly the same picture as drawing everything.
 #[test]
-fn overlay_legends_differ_between_keys() {
-    // Russian letters should be drawn: the Q key (й) and the F key (а) must not look alike.
+fn partial_redraw_matches_a_full_one() {
     let gfx = Gfx::new().unwrap();
-    let layouts = layouts();
-    let settings = Settings::default();
-    let pal = theme::Overlay::new(false, Glass::Solid);
-    let mut ov = Overlay::offscreen(&gfx).unwrap();
-    ov.set_scale(settings.key_size, 96).unwrap();
-    let view = View { layout: &layouts.list[0], shift: false, caps: false, latched: &[], arrange: false, dwell: None };
-    ov.render(&gfx, &settings, &view, &pal);
-    let c = ov.canvas();
-    let px = c.pixels();
-    let key_pixels = |code: &str| -> Vec<u8> {
-        let i = keyboard::index_of_code(code).unwrap();
-        let r = key_rect(i, settings.key_size);
-        let mut out = Vec::new();
-        for y in r.1..r.1 + r.3 {
-            let start = ((y * c.w + r.0) * 4) as usize;
-            out.extend_from_slice(&px[start..start + (r.2 * 4) as usize]);
+    let (layouts, us) = (layouts(), Layout::us());
+    let render = |partial: bool, style: Style| {
+        let settings = Settings { style, ..Settings::default() };
+        let pal = theme::Overlay::new(&settings, false, true);
+        let mut ov = Overlay::offscreen(&gfx).unwrap();
+        ov.set_scale(50.0, &Shape::new(&settings).with_stretch(1.1), 96).unwrap();
+        let view = |press| View {
+            main: &layouts.list[0],
+            hint: &us,
+            swapped: false,
+            shift: false,
+            caps: false,
+            latched: &[],
+            hover: None,
+            dwell: None,
+            press,
+        };
+        let key = keyboard::index_of_code("KeyF").unwrap();
+        let pressed = |i| if i == key { 0.5 } else { 0.0 };
+        if partial {
+            ov.render(&gfx, &settings, &view(&pressed), &pal, None);
+            ov.render(&gfx, &settings, &view(&|_| 0.0), &pal, Some(&[key]));
+        } else {
+            ov.render(&gfx, &settings, &view(&|_| 0.0), &pal, None);
         }
-        out
+        ov.picture().pixels().to_vec()
     };
-    assert_ne!(key_pixels("KeyQ"), key_pixels("KeyF"));
-    assert!(KEYS.len() > 50);
-}
-
-/// Integer pixel rect (x, y, w, h) of a key's legend area at 96 DPI, mirroring the overlay
-/// geometry closely enough for comparisons.
-fn key_rect(i: usize, key_size: f32) -> (i32, i32, i32, i32) {
-    let unit = key_size.round();
-    let gap = (unit * 0.095).round().max(2.0);
-    let pad = (unit * 0.26).round();
-    let row = keyboard::ROW_STARTS.iter().rposition(|&s| s <= i).unwrap();
-    let mut x = pad;
-    for key in &KEYS[keyboard::ROW_STARTS[row]..i] {
-        x += key.width * unit + (key.width - 1.0) * gap + gap;
+    for style in [Style::Panel, Style::Keys, Style::Letters] {
+        assert!(render(false, style) == render(true, style), "{style:?}");
     }
-    let y = pad + row as f32 * (unit + gap);
-    let inset = (unit * 0.2) as i32;
-    (x as i32 + inset, y as i32 + inset, unit as i32 - 2 * inset, unit as i32 - 2 * inset)
 }
 
 #[test]
-fn settings_renders_every_section() {
+fn settings_renders_every_page() {
     let gfx = Gfx::new().unwrap();
-    let layouts = layouts();
-    let settings = Settings::default();
-    let cx = UiCtx {
-        gfx: &gfx,
-        settings: &settings,
-        layouts: &layouts,
-        hotkey_ok: true,
-        shortcut: "Ctrl + Alt + K".into(),
-        arranging: false,
-        autostart: true,
-    };
-    for light in [false, true] {
-        let mut win = SettingsWindow::offscreen(&gfx, light, 96).unwrap();
-        for section in 0..SettingsWindow::SECTION_COUNT {
-            let (w, h, px) = win.render_section(&cx, section);
-            let img = Image::opaque(w, h, &px);
-            img.save(&format!("settings-{}-{section}", if light { "light" } else { "dark" }));
-            assert_eq!((w, h), (780, 540));
-            assert!(img.color_count() > 40, "section {section} looks blank");
-            // Sidebar and content backgrounds differ.
-            assert_ne!(img.pixel(5, 300), img.pixel(770, 530));
+    let (layouts, us) = (layouts(), Layout::us());
+    // A user's own preset, with the picker open, shows everything the Colors page can have.
+    let mine = colors::Scheme { name: "My colors".into(), ..colors::built_in()[1].clone() };
+    let mut own = Settings { colors: mine.name.clone(), my_colors: vec![mine], cursor_effect: CursorEffect::Circle, ..Settings::default() };
+    (0..14).for_each(|i| own.set_key_show(i, KeyShow::Hidden));
+    own.set_key_show(30, KeyShow::Blank);
+    let plain = Settings { glass: Glass::Tinted, ..Settings::default() };
+    for (name, light, settings) in [("dark", false, &plain), ("light", true, &plain), ("own", false, &own)] {
+        let update = if light { Status::Ready("0.2.7".into()) } else { Status::UpToDate };
+        let pal = theme::Overlay::new(settings, light, false);
+        let cx = UiCtx {
+            gfx: &gfx,
+            settings,
+            layouts: &layouts,
+            learning: "Russian",
+            main: &layouts.list[0],
+            hint: &us,
+            swapped: false,
+            pal: &pal,
+            light,
+            hotkey_ok: true,
+            shortcut: "Ctrl + Alt + K".into(),
+            arranging: false,
+            autostart: true,
+            update: &update,
+        };
+        for (size_name, size, zoom) in [("", SettingsWindow::TEST_SIZES[0], 1.3), ("-small", SettingsWindow::TEST_SIZES[1], 1.0)] {
+            let mut win = SettingsWindow::offscreen(&gfx, light, size, zoom).unwrap();
+            for page in 0..SettingsWindow::PAGE_COUNT {
+                for scroll in if name == "own" && page == pages::COLORS { vec![0.0, 300.0] } else { vec![0.0] } {
+                    let (w, h, px) = win.render_page(&cx, page, scroll, (name == "own").then_some(0));
+                    let img = Image::opaque(w, h, &px);
+                    img.save(&format!("settings-{name}{size_name}-{page}{}", if scroll > 0.0 { "-scrolled" } else { "" }));
+                    assert!(img.color_count() > 40, "page {page} looks blank");
+                }
+            }
         }
     }
 }

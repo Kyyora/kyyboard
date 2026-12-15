@@ -1,14 +1,17 @@
 //! The settings window.
 //!
-//! Every setting is one `Row`: a title, a short explanation and a control. `rows()`
-//! lists them per section and `act()` applies a change, so adding a setting means
-//! adding one row and one match arm.
+//! What is on each page is in `pages`; this draws it and handles mouse and keyboard.
+//! Drawing uses its own units: one unit is one pixel at 100% scaling and 100% zoom.
 
 use crate::app::App;
-use crate::gfx::{Align, Canvas, Face, Rect};
-use crate::keyboard::Extra;
+use crate::board::{Board, Shape, View, key_visible};
+use crate::colors::{Hex, Scheme};
+use crate::cursor;
+use crate::gfx::{Align, Canvas, Face, Gfx, Rect, rgb};
+use crate::keyboard::{self, KEYS, Kind};
+use crate::pages::{self, Act, COLORS, Control, Id, KEYS_PAGE, LETTERS, LOOK, Local, MOUSE, PAGES, Row, Typing, UiCtx, act, percent, rows};
 use crate::platform;
-use crate::settings::*;
+use crate::settings::{CursorEffect, Hotkey, KeyShow, MouseTyping, ZOOM_RANGE};
 use crate::theme::Ui;
 
 use windows::Win32::Foundation::*;
@@ -21,349 +24,26 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("Kyyboard.Settings");
-const WIDTH: f32 = 780.0;
-const HEIGHT: f32 = 540.0;
-const SIDEBAR: f32 = 200.0;
-const CONTENT_X: f32 = SIDEBAR + 36.0;
-const CONTENT_R: f32 = WIDTH - 36.0;
-const ROW_TOP: f32 = 82.0;
-const ROW_H: f32 = 62.0;
+/// A paint request came while the app was busy: ask again.
+const WM_REPAINT: u32 = WM_APP + 10;
+const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
-const SECTIONS: [&str; 7] = ["General", "Appearance", "Legends", "Behavior", "Mouse typing", "Games", "About"];
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Id {
-    Enabled,
-    Shortcut,
-    Autostart,
-    Languages,
-    Theme,
-    Glass,
-    Opacity,
-    KeySize,
-    Style,
-    Hint,
-    Tricky,
-    Fingers,
-    Home,
-    Extras,
-    Idle,
-    IdleDelay,
-    Ghost,
-    Monitor,
-    Arrange,
-    ResetPosition,
-    Mouse,
-    HoverDelay,
-    GameIdle,
-    GameAlways,
-    Privacy,
-    Version,
-    SettingsFolder,
-    LayoutsFolder,
-    ResetAll,
-}
-
-enum Control {
-    Toggle(bool),
-    Choice(&'static [&'static str], usize),
-    Slider { value: f32, min: f32, max: f32, label: String },
-    Button(&'static str),
-    Chips(Vec<(&'static str, bool)>),
-    Shortcut(String),
-    Info(String),
-}
-
-/// What the settings window shows, gathered from the app. Keeping drawing separate from
-/// the app lets tests render the window off-screen.
-pub struct UiCtx<'a> {
-    pub gfx: &'a crate::gfx::Gfx,
-    pub settings: &'a Settings,
-    pub layouts: &'a crate::layouts::Layouts,
-    pub hotkey_ok: bool,
-    pub shortcut: String,
-    pub arranging: bool,
-    pub autostart: bool,
-}
-
-struct Row {
-    id: Id,
-    title: &'static str,
-    help: String,
-    control: Control,
-}
-
-fn row(id: Id, title: &'static str, help: &str, control: Control) -> Row {
-    Row { id, title, help: help.to_string(), control }
-}
-
-fn slider(value: f32, min: f32, max: f32, label: String) -> Control {
-    Control::Slider { value, min, max, label }
-}
-
-fn rows(section: usize, app: &UiCtx, capturing: bool) -> Vec<Row> {
-    let s = &app.settings;
-    match section {
-        0 => {
-            let langs = app.layouts.list.iter().map(|l| format!("{} ({})", l.native_name, l.name)).collect::<Vec<_>>().join(", ");
-            let mut v = vec![
-                row(Id::Enabled, "Overlay", "Appears while you type in a language it knows.", Control::Toggle(s.enabled)),
-                row(
-                    Id::Shortcut,
-                    "Show or hide",
-                    if app.hotkey_ok {
-                        "Turns the overlay on or off from anywhere."
-                    } else {
-                        "Another app already uses this shortcut. Pick a different one."
-                    },
-                    Control::Shortcut(if capturing { "Press a shortcut…".into() } else { app.shortcut.clone() }),
-                ),
-                row(Id::Autostart, "Start with Windows", "Starts quietly in the tray.", Control::Toggle(app.autostart)),
-                row(Id::Languages, "Languages", "Layouts the overlay can show.", Control::Info(langs)),
-            ];
-            if !app.layouts.errors.is_empty() {
-                v[3].help = format!("Skipped: {}", app.layouts.errors.join("; "));
-            }
-            v
-        }
-        1 => vec![
-            row(Id::Theme, "Theme", "System follows your Windows setting.", Control::Choice(Theme::LABELS, s.theme.index())),
-            row(
-                Id::Glass,
-                "Background",
-                "Frosted softly blurs whatever is behind the overlay.",
-                Control::Choice(Glass::LABELS, s.glass.index()),
-            ),
-            row(
-                Id::Opacity,
-                "Opacity",
-                "How solid the overlay is while you type.",
-                slider(s.opacity, 0.4, 1.0, format!("{:.0}%", s.opacity * 100.0)),
-            ),
-            row(
-                Id::KeySize,
-                "Size",
-                "Size of one letter key.",
-                slider(s.key_size, KEY_SIZE_RANGE.0, KEY_SIZE_RANGE.1, format!("{:.0} px", s.key_size)),
-            ),
-        ],
-        2 => vec![
-            row(
-                Id::Style,
-                "English letter",
-                "Where the English letter sits on each key.",
-                Control::Choice(LegendStyle::LABELS, s.legend_style.index()),
-            ),
-            row(
-                Id::Hint,
-                "English visibility",
-                "Fade the English letters out as you learn.",
-                Control::Choice(Hint::LABELS, s.english_hint.index()),
-            ),
-            row(
-                Id::Tricky,
-                "Mark tricky keys",
-                "A dot on keys that type something other than their keycap.",
-                Control::Toggle(s.tricky_dots),
-            ),
-            row(Id::Fingers, "Finger zones", "Tints each key by the finger that types it.", Control::Toggle(s.finger_zones)),
-            row(Id::Home, "Home-row markers", "Marks the keys under your index fingers.", Control::Toggle(s.home_markers)),
-            row(Id::Extras, "Extra keys", "", Control::Chips(Extra::ALL.iter().map(|(e, name)| (*name, s.has_extra(*e))).collect())),
-        ],
-        3 => vec![
-            row(
-                Id::Idle,
-                "When idle",
-                "Ghost fades to a faint outline you can still glance at.",
-                Control::Choice(IdleMode::LABELS, s.idle.index()),
-            ),
-            row(
-                Id::IdleDelay,
-                "Idle after",
-                "How long after your last key press.",
-                slider(s.idle_delay, 1.0, 15.0, format!("{:.1} s", s.idle_delay)),
-            ),
-            row(
-                Id::Ghost,
-                "Ghost strength",
-                "How visible the ghost is.",
-                slider(s.ghost_opacity, 0.05, 0.6, format!("{:.0}%", s.ghost_opacity * 100.0)),
-            ),
-            row(
-                Id::Monitor,
-                "Screen",
-                "Follow active keeps it on the screen you are working on.",
-                Control::Choice(MonitorMode::LABELS, s.monitor.index()),
-            ),
-            row(
-                Id::Arrange,
-                "Position and size",
-                "Drag the overlay to move it, scroll to resize.",
-                Control::Button(if app.arranging { "Done" } else { "Move" }),
-            ),
-            row(Id::ResetPosition, "Reset position", "Back to the bottom center of the screen.", Control::Button("Reset")),
-        ],
-        4 => vec![
-            row(
-                Id::Mouse,
-                "Mouse typing",
-                "Type by clicking keys, or by resting the pointer on them.",
-                Control::Choice(MouseTyping::LABELS, s.mouse_typing.index()),
-            ),
-            row(
-                Id::HoverDelay,
-                "Hover delay",
-                "How long to rest on a key before it types.",
-                slider(s.hover_delay_ms as f32, 150.0, 2000.0, format!("{} ms", s.hover_delay_ms)),
-            ),
-            row(
-                Id::Privacy,
-                "In full-screen apps",
-                "Mouse typing pauses so games never receive simulated keys.",
-                Control::Info(String::new()),
-            ),
-        ],
-        5 => vec![
-            row(
-                Id::GameIdle,
-                "Hide instead of ghosting",
-                "In full-screen apps the overlay hides fully when idle, so games keep full speed.",
-                Control::Toggle(s.game_hide_idle),
-            ),
-            row(
-                Id::GameAlways,
-                "Never show in full-screen apps",
-                "Keeps the overlay away from games entirely.",
-                Control::Toggle(s.game_hide_always),
-            ),
-            row(
-                Id::Privacy,
-                "Safe with anti-cheat",
-                "Only reads key presses. Never hooks, reads or changes another program.",
-                Control::Info(String::new()),
-            ),
-        ],
-        _ => vec![
-            row(
-                Id::Version,
-                "Kyyboard",
-                "A calm keyboard overlay for learning a second layout.",
-                Control::Info(format!("Version {}", env!("CARGO_PKG_VERSION"))),
-            ),
-            row(Id::SettingsFolder, "Settings file", "Plain text, safe to edit while Kyyboard is closed.", Control::Button("Open folder")),
-            row(
-                Id::LayoutsFolder,
-                "Add a language",
-                "Drop a layout file into this folder. Start from example.toml.txt.",
-                Control::Button("Open folder"),
-            ),
-            row(Id::ResetAll, "Reset settings", "Restores every setting to its default.", Control::Button("Reset")),
-        ],
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Act {
-    Toggle,
-    Pick(usize),
-    Set(f32),
-    Step(i32),
-    Press,
-}
-
-fn act(app: &mut App, id: Id, a: Act) {
-    let old = app.settings.clone();
-    let s = &mut app.settings;
-    let pick = |a: Act, current: usize, len: usize| -> usize {
-        match a {
-            Act::Pick(i) => i.min(len - 1),
-            Act::Step(d) => (current as i32 + d).clamp(0, len as i32 - 1) as usize,
-            _ => (current + 1) % len,
-        }
-    };
-    let num = |a: Act, value: f32, min: f32, max: f32, step: f32| -> f32 {
-        let v = match a {
-            Act::Set(v) => v,
-            Act::Step(d) => value + d as f32 * step,
-            _ => value,
-        };
-        ((v / step).round() * step).clamp(min, max)
-    };
-    match id {
-        Id::Enabled => {
-            app.toggle_enabled();
-            return;
-        }
-        Id::Autostart => {
-            platform::set_autostart(platform::autostart_value().is_none());
-            return;
-        }
-        Id::Theme => s.theme = Theme::from_index(pick(a, s.theme.index(), Theme::LABELS.len())),
-        Id::Glass => s.glass = Glass::from_index(pick(a, s.glass.index(), Glass::LABELS.len())),
-        Id::Opacity => s.opacity = num(a, s.opacity, 0.4, 1.0, 0.05),
-        Id::KeySize => s.key_size = num(a, s.key_size, KEY_SIZE_RANGE.0, KEY_SIZE_RANGE.1, 2.0),
-        Id::Style => s.legend_style = LegendStyle::from_index(pick(a, s.legend_style.index(), LegendStyle::LABELS.len())),
-        Id::Hint => s.english_hint = Hint::from_index(pick(a, s.english_hint.index(), Hint::LABELS.len())),
-        Id::Tricky => s.tricky_dots = !s.tricky_dots,
-        Id::Fingers => s.finger_zones = !s.finger_zones,
-        Id::Home => s.home_markers = !s.home_markers,
-        Id::Extras => {
-            if let Act::Pick(i) = a
-                && let Some((e, _)) = Extra::ALL.get(i)
-            {
-                s.extra_keys ^= *e as u8;
-            }
-        }
-        Id::Idle => s.idle = IdleMode::from_index(pick(a, s.idle.index(), IdleMode::LABELS.len())),
-        Id::IdleDelay => s.idle_delay = num(a, s.idle_delay, 1.0, 15.0, 0.5),
-        Id::Ghost => s.ghost_opacity = num(a, s.ghost_opacity, 0.05, 0.6, 0.05),
-        Id::Monitor => s.monitor = MonitorMode::from_index(pick(a, s.monitor.index(), MonitorMode::LABELS.len())),
-        Id::Arrange => {
-            if app.is_arranging() {
-                app.end_arrange();
-            } else {
-                app.start_arrange();
-            }
-            return;
-        }
-        Id::ResetPosition => {
-            app.reset_position();
-            return;
-        }
-        Id::Mouse => s.mouse_typing = MouseTyping::from_index(pick(a, s.mouse_typing.index(), MouseTyping::LABELS.len())),
-        Id::HoverDelay => s.hover_delay_ms = num(a, s.hover_delay_ms as f32, 150.0, 2000.0, 50.0) as u32,
-        Id::GameIdle => s.game_hide_idle = !s.game_hide_idle,
-        Id::GameAlways => s.game_hide_always = !s.game_hide_always,
-        Id::SettingsFolder => {
-            if let Some(dir) = app.store.dir() {
-                platform::open_path(dir);
-            }
-            return;
-        }
-        Id::LayoutsFolder => {
-            if let Some(dir) = data_dir().map(|d| d.join("layouts")) {
-                let _ = std::fs::create_dir_all(&dir);
-                let example = dir.join("example.toml.txt");
-                if !example.exists() {
-                    let _ = std::fs::write(&example, include_str!("../layouts/ru.toml"));
-                }
-                platform::open_path(&dir);
-            }
-            return;
-        }
-        Id::ResetAll => {
-            let enabled = s.enabled;
-            *s = Settings { enabled, ..Settings::default() };
-            app.register_hotkey();
-        }
-        Id::Shortcut | Id::Languages | Id::Privacy | Id::Version => return,
-    }
-    app.settings_changed(&old);
-}
+const SIZE: (f32, f32) = (860.0, 640.0);
+const MIN_SIZE: (f32, f32) = (700.0, 460.0);
+const SIDEBAR: f32 = 184.0;
+const MARGIN: f32 = 28.0;
+const MAX_CONTENT: f32 = 720.0;
+const CARD_PAD: f32 = 18.0;
+const ROW_PAD: f32 = 13.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Nav(usize),
+    /// -1 zooms out, 1 zooms in, 0 goes back to automatic.
+    Zoom(i32),
+    /// A key on the Keys page.
+    Key(usize),
+    /// Row, and part of its control.
     Control(usize, usize),
 }
 
@@ -371,24 +51,54 @@ pub struct SettingsWindow {
     hwnd: HWND,
     canvas: Canvas,
     dpi: u32,
+    zoom: f32,
     pal: Ui,
-    section: usize,
+    light: bool,
+    page: usize,
+    scroll: f32,
+    /// Where the scrolling rows begin, and how far they can scroll. Set while painting.
+    rows_top: f32,
+    max_scroll: f32,
     hits: Vec<(Rect, Hit)>,
     hover: Option<Hit>,
     focus: Option<usize>,
+    /// Scroll the focused row into view on the next paint.
+    reveal: bool,
     keyboard_used: bool,
-    slider: Option<(usize, Rect)>,
-    capturing: bool,
+    /// The slider or color picker being dragged: its row, part and track.
+    drag: Option<(usize, usize, Rect)>,
+    /// Dragging over keys on the Keys page changes them to this.
+    painting: Option<KeyShow>,
+    /// Where the pointer and the keyboard preview are.
+    pointer: Option<(f32, f32)>,
+    preview: Rect,
+    local: Local,
     tracking: bool,
-    light: bool,
+}
+
+/// A comfortable zoom for a screen: large high-resolution screens get larger text.
+fn auto_zoom(mon: &platform::Monitor) -> f32 {
+    let height = (mon.work.bottom - mon.work.top) as f32 / (mon.dpi as f32 / 96.0);
+    ((height / 1040.0 * 20.0).round() / 20.0).clamp(1.0, 1.5)
+}
+
+/// Outer window size for a client area given in drawing units.
+fn outer_size(size: (f32, f32), dpi: u32, zoom: f32) -> (i32, i32) {
+    let k = dpi as f32 / 96.0 * zoom;
+    let mut r = RECT { left: 0, top: 0, right: (size.0 * k).round() as i32, bottom: (size.1 * k).round() as i32 };
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), dpi);
+    }
+    (r.right - r.left, r.bottom - r.top)
 }
 
 impl SettingsWindow {
-    pub fn create(app: &App) -> Result<SettingsWindow> {
+    pub fn create(gfx: &Gfx, light: bool, zoom: Option<f32>) -> Result<SettingsWindow> {
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
             let icon = LoadIconW(Some(hinstance.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default();
             let class = WNDCLASSW {
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(settings_proc),
                 hInstance: hinstance.into(),
                 lpszClassName: CLASS,
@@ -401,89 +111,97 @@ impl SettingsWindow {
             let mut cursor = POINT::default();
             let _ = GetCursorPos(&mut cursor);
             let mon = platform::monitor_at(cursor.x, cursor.y);
-            let scale = mon.dpi as f32 / 96.0;
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-            let mut r = RECT { left: 0, top: 0, right: (WIDTH * scale) as i32, bottom: (HEIGHT * scale) as i32 };
-            let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), mon.dpi);
-            let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+            let zoom = zoom.unwrap_or_else(|| auto_zoom(&mon));
             let wa = mon.work;
+            let (ww, wh) = outer_size(SIZE, mon.dpi, zoom);
+            let (ww, wh) = (ww.min(wa.right - wa.left), wh.min(wa.bottom - wa.top));
             let x = wa.left + ((wa.right - wa.left) - ww) / 2;
             let y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
 
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                CLASS,
-                w!("Kyyboard settings"),
-                style,
-                x,
-                y,
-                ww,
-                wh,
-                None,
-                None,
-                Some(hinstance.into()),
-                None,
-            )?;
+            let title = w!("Kyyboard settings");
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, title, STYLE, x, y, ww, wh, None, None, Some(hinstance.into()), None)?;
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            let canvas = Canvas::new(&app.gfx, client.right, client.bottom, true)?;
-            canvas.set_dpi(dpi);
-            platform::set_dark_title_bar(hwnd, !app.light);
-            let win = SettingsWindow {
-                hwnd,
-                canvas,
-                dpi,
-                pal: Ui::new(app.light),
-                section: 0,
-                hits: Vec::new(),
-                hover: None,
-                focus: None,
-                keyboard_used: false,
-                slider: None,
-                capturing: false,
-                tracking: false,
-                light: app.light,
-            };
+            platform::set_dark_title_bar(hwnd, !light);
+            let mut win = SettingsWindow::with_canvas(Canvas::new(gfx, 1, 1, true)?, light, dpi, zoom);
+            win.hwnd = hwnd;
+            win.resize();
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             Ok(win)
         }
     }
 
-    /// A settings view that only draws into memory. Used by tests; never touches the screen.
-    #[cfg(test)]
-    pub fn offscreen(gfx: &crate::gfx::Gfx, light: bool, dpi: u32) -> Result<SettingsWindow> {
-        let k = dpi as f32 / 96.0;
-        let canvas = Canvas::new(gfx, (WIDTH * k).round() as i32, (HEIGHT * k).round() as i32, true)?;
-        canvas.set_dpi(dpi);
-        Ok(SettingsWindow {
+    fn with_canvas(canvas: Canvas, light: bool, dpi: u32, zoom: f32) -> SettingsWindow {
+        canvas.set_dpi(dpi as f32 * zoom);
+        SettingsWindow {
             hwnd: HWND::default(),
             canvas,
             dpi,
+            zoom,
             pal: Ui::new(light),
-            section: 0,
+            light,
+            page: 0,
+            scroll: 0.0,
+            rows_top: 0.0,
+            max_scroll: 0.0,
             hits: Vec::new(),
             hover: None,
             focus: None,
+            reveal: false,
             keyboard_used: false,
-            slider: None,
-            capturing: false,
+            drag: None,
+            painting: None,
+            pointer: None,
+            preview: Rect::default(),
+            local: Local::default(),
             tracking: false,
-            light,
-        })
+        }
     }
 
-    /// Draws one section into memory and returns the pixels. Used by tests.
+    /// A settings view that only draws into memory. Used by tests; never touches the screen.
     #[cfg(test)]
-    pub fn render_section(&mut self, cx: &UiCtx, section: usize) -> (i32, i32, Vec<u8>) {
-        self.section = section.min(SECTIONS.len() - 1);
+    pub fn offscreen(gfx: &Gfx, light: bool, size: (f32, f32), zoom: f32) -> Result<SettingsWindow> {
+        let canvas = Canvas::new(gfx, (size.0 * zoom) as i32, (size.1 * zoom) as i32, true)?;
+        Ok(SettingsWindow::with_canvas(canvas, light, 96, zoom))
+    }
+
+    /// Draws one page into memory and returns the pixels. Used by tests.
+    #[cfg(test)]
+    pub fn render_page(&mut self, cx: &UiCtx, page: usize, scroll: f32, slot: Option<usize>) -> (i32, i32, Vec<u8>) {
+        self.page = page;
+        self.scroll = scroll;
+        self.local.slot = slot;
         self.paint(cx);
         (self.canvas.w, self.canvas.h, self.canvas.pixels())
     }
 
     #[cfg(test)]
-    pub const SECTION_COUNT: usize = SECTIONS.len();
+    pub const PAGE_COUNT: usize = PAGES.len();
+    #[cfg(test)]
+    pub const TEST_SIZES: [(f32, f32); 2] = [SIZE, MIN_SIZE];
+    #[cfg(test)]
+    pub fn painted(&self) -> bool {
+        !self.hits.is_empty()
+    }
+    /// Window pixels in the middle of a control.
+    #[cfg(test)]
+    pub fn spot_of(&self, cx: &UiCtx, id: Id, part: usize) -> Option<(i32, i32)> {
+        let row = rows(self.page, cx, &self.local).iter().position(|r| r.id == id)?;
+        self.middle_of(Hit::Control(row, part))
+    }
+    #[cfg(test)]
+    pub fn spot_of_key(&self, key: usize) -> Option<(i32, i32)> {
+        self.middle_of(Hit::Key(key))
+    }
+    #[cfg(test)]
+    fn middle_of(&self, hit: Hit) -> Option<(i32, i32)> {
+        let (r, _) = self.hits.iter().find(|(_, h)| *h == hit)?;
+        Some(((r.cx() * self.scale()) as i32, (r.cy() * self.scale()) as i32))
+    }
+    #[cfg(test)]
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
 
     pub fn focus(&self) {
         unsafe {
@@ -492,6 +210,7 @@ impl SettingsWindow {
             }
             let _ = SetForegroundWindow(self.hwnd);
         }
+        self.invalidate();
     }
 
     pub fn destroy(self) {
@@ -513,226 +232,506 @@ impl SettingsWindow {
         self.invalidate();
     }
 
+    /// Pixels per drawing unit.
     fn scale(&self) -> f32 {
-        self.dpi as f32 / 96.0
+        self.dpi as f32 / 96.0 * self.zoom
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+        let visible = |h: &Hit| !matches!(h, Hit::Control(..)) || y >= self.rows_top;
+        self.hits.iter().rev().find(|(r, h)| r.contains(x, y) && visible(h)).map(|(_, h)| *h)
     }
 
     // ---------- painting ----------
 
     fn paint(&mut self, app: &UiCtx) {
-        let pal = &self.pal;
-        let gfx = &app.gfx;
-        let c = &self.canvas;
+        let gfx = app.gfx;
+        let (vw, vh) = (self.canvas.w as f32 / self.scale(), self.canvas.h as f32 / self.scale());
         self.hits.clear();
-        c.begin(pal.bg);
+        self.canvas.begin();
+        self.canvas.clear(self.pal.bg);
+        self.paint_sidebar(app, vh);
 
-        // Sidebar
-        c.fill_rrect(Rect::new(0.0, 0.0, SIDEBAR, HEIGHT), 0.0, pal.sidebar);
-        c.line(gfx, (SIDEBAR - 0.5, 0.0), (SIDEBAR - 0.5, HEIGHT), 1.0, pal.line);
-        c.text(gfx, "Kyyboard", Rect::new(24.0, 22.0, 160.0, 26.0), 17.0, 600, pal.text, Align::Left, Face::Text);
-        let status = if app.settings.enabled { "On" } else { "Off" };
-        let status_color = if app.settings.enabled { pal.accent } else { pal.faint };
-        c.circle(28.0, 59.0, 3.5, status_color);
-        c.text(gfx, status, Rect::new(38.0, 50.0, 140.0, 18.0), 12.5, 400, pal.muted, Align::Left, Face::Text);
-        for (i, name) in SECTIONS.iter().enumerate() {
-            let r = Rect::new(12.0, 88.0 + i as f32 * 38.0, SIDEBAR - 24.0, 34.0);
-            let selected = i == self.section;
+        let room = vw - SIDEBAR - MARGIN;
+        let width = room.min(MAX_CONTENT);
+        let left = SIDEBAR + ((room - width) / 2.0).max(0.0) + 8.0;
+        let title = Rect::new(left, 22.0, width, 32.0);
+        self.canvas.text(gfx, PAGES[self.page].0, title, 24.0, 600, self.pal.text, Align::Left, Face::Display);
+        let mut top = 66.0;
+        self.preview = Rect::default();
+        if matches!(self.page, LOOK | COLORS | LETTERS | KEYS_PAGE | MOUSE) {
+            self.preview = self.paint_preview(app, Rect::new(left, top, width, vh * 0.36));
+            top = self.preview.bottom() + 14.0;
+        }
+        self.rows_top = top;
+
+        // Measure first, so the scroll position can be limited before drawing.
+        struct Place {
+            y: f32,
+            h: f32,
+            text_w: f32,
+            text_h: f32,
+            /// Height of a control that sits below the text instead of beside it.
+            below: Option<f32>,
+        }
+        let rows = rows(self.page, app, &self.local);
+        let inner = width - 2.0 * CARD_PAD;
+        let mut places: Vec<Place> = Vec::with_capacity(rows.len());
+        let mut y = if rows.first().is_some_and(|r| r.group.is_some()) { 28.0 } else { 0.0 };
+        for (i, r) in rows.iter().enumerate() {
+            if i > 0 && r.group.is_some() {
+                y += 42.0; // room for the heading
+            }
+            let below = height_below(gfx, &r.control, inner);
+            let text_w = if below.is_some() { inner } else { inner - control_width(gfx, &r.control) - 20.0 };
+            let help = gfx.paragraph_height(&r.help, 13.0, 400, text_w);
+            let text_h = match (r.title.is_empty(), help > 0.0) {
+                (true, _) => 0.0,
+                (_, true) => help + 23.0,
+                _ => 21.0,
+            };
+            let content = match below {
+                Some(control) if text_h > 0.0 => text_h + 10.0 + control,
+                Some(control) => control,
+                None => text_h.max(34.0),
+            };
+            let h = content + 2.0 * ROW_PAD;
+            places.push(Place { y, h, text_w, text_h, below });
+            y += h;
+        }
+        let view_h = vh - top;
+        self.max_scroll = (y + 24.0 - view_h).max(0.0);
+        if std::mem::take(&mut self.reveal)
+            && let Some(p) = self.focus.and_then(|f| places.get(f))
+        {
+            self.scroll = self.scroll.min(p.y - 24.0).max(p.y + p.h + 24.0 - view_h);
+        }
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+
+        let (c, pal) = (&self.canvas, &self.pal);
+        c.push_clip(Rect::new(SIDEBAR, top, vw - SIDEBAR, view_h));
+        let origin = top - self.scroll;
+        // Cards: one behind each run of rows up to the next group.
+        let mut start = 0;
+        for end in 1..=rows.len() {
+            if end == rows.len() || rows[end].group.is_some() {
+                let (first, last) = (&places[start], &places[end - 1]);
+                let card = Rect::new(left, origin + first.y, width, last.y + last.h - first.y);
+                c.fill_rrect(card, 10.0, pal.card);
+                c.stroke_rrect(card, 10.0, 1.0, pal.line);
+                start = end;
+            }
+        }
+        let mut hits = Vec::new();
+        for (i, (r, p)) in rows.iter().zip(&places).enumerate() {
+            let ry = origin + p.y;
+            let x = left + CARD_PAD;
+            if let Some(name) = r.group {
+                let at = Rect::new(left + 2.0, ry - 26.0, width, 20.0);
+                c.text(gfx, name, at, 13.0, 600, pal.muted, Align::Left, Face::Text);
+            } else if i > 0 && !r.title.is_empty() {
+                c.line(gfx, (x, ry), (left + width - CARD_PAD, ry), 1.0, pal.line);
+            }
+            let ty = if p.below.is_some() { ry + ROW_PAD } else { ry + (p.h - p.text_h) / 2.0 };
+            c.text(gfx, &r.title, Rect::new(x, ty, p.text_w, 20.0), 14.5, 600, pal.text, Align::Left, Face::Text);
+            let color = if r.id == Id::Shortcut && !app.hotkey_ok { pal.warning } else { pal.muted };
+            c.paragraph(gfx, &r.help, (x, ty + 23.0), p.text_w, 13.0, 400, color);
+            let area = match p.below {
+                Some(h) => Rect::new(x, ry + p.h - ROW_PAD - h, inner, h),
+                None => {
+                    let w = control_width(gfx, &r.control);
+                    Rect::new(x + inner - w, ry, w, p.h)
+                }
+            };
+            let focused = self.keyboard_used && self.focus == Some(i);
+            self.draw_control(app, i, r, area, focused, &mut hits);
+        }
+        c.pop_clip();
+
+        if self.max_scroll > 0.0 {
+            let track = view_h - 16.0;
+            let len = (track * view_h / (view_h + self.max_scroll)).max(30.0);
+            let at = top + 8.0 + (track - len) * self.scroll / self.max_scroll;
+            c.fill_rrect(Rect::new(vw - 9.0, at, 4.0, len), 2.0, pal.faint.alpha(0.5));
+        }
+        self.hits.extend(hits);
+        if self.canvas.end().is_err() && self.canvas.recreate(gfx).is_ok() {
+            // Windows dropped the drawing surface. The new one is drawn on the next paint.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_REPAINT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn paint_sidebar(&mut self, app: &UiCtx, vh: f32) {
+        let (c, pal, gfx) = (&self.canvas, &self.pal, app.gfx);
+        c.text(gfx, "Kyyboard", Rect::new(26.0, 22.0, 150.0, 26.0), 17.0, 700, pal.text, Align::Left, Face::Display);
+        let (status, color) = if app.settings.enabled { ("On", pal.good) } else { ("Off", pal.faint) };
+        c.circle(30.0, 59.0, 3.5, color);
+        c.text(gfx, status, Rect::new(40.0, 50.0, 120.0, 18.0), 12.5, 400, pal.muted, Align::Left, Face::Text);
+
+        for (i, (name, icon)) in PAGES.iter().enumerate() {
+            let r = Rect::new(12.0, 84.0 + i as f32 * 39.0, SIDEBAR - 20.0, 35.0);
+            let selected = i == self.page;
             if selected {
                 c.fill_rrect(r, 8.0, pal.selected);
-                c.fill_rrect(Rect::new(r.x, r.y + 9.0, 3.0, 16.0), 1.5, pal.accent);
             } else if self.hover == Some(Hit::Nav(i)) {
                 c.fill_rrect(r, 8.0, pal.hover);
             }
             let color = if selected { pal.text } else { pal.muted };
-            c.text(
-                gfx,
-                name,
-                Rect::new(r.x + 16.0, r.y, r.w - 16.0, r.h),
-                13.5,
-                if selected { 600 } else { 400 },
-                color,
-                Align::Left,
-                Face::Text,
-            );
+            let icon_color = if selected { pal.accent } else { pal.muted };
+            c.text(gfx, icon, Rect::new(r.x + 12.0, r.y, 18.0, r.h), 15.0, 400, icon_color, Align::Center, Face::Icon);
+            let weight = if selected { 600 } else { 400 };
+            c.text(gfx, name, Rect::new(r.x + 42.0, r.y, r.w - 42.0, r.h), 14.0, weight, color, Align::Left, Face::Text);
             self.hits.push((r, Hit::Nav(i)));
         }
-        let shortcut = format!("Shortcut  {}", app.shortcut);
-        c.text(gfx, &shortcut, Rect::new(24.0, HEIGHT - 44.0, SIDEBAR - 36.0, 20.0), 12.0, 400, pal.faint, Align::Left, Face::Text);
 
-        // Content
-        let title = SECTIONS[self.section];
-        c.text(gfx, title, Rect::new(CONTENT_X, 24.0, 400.0, 32.0), 22.0, 600, pal.text, Align::Left, Face::Text);
-
-        let rows = rows(self.section, app, self.capturing);
-        let mut y = ROW_TOP;
-        for (ri, r) in rows.iter().enumerate() {
-            let chips = matches!(r.control, Control::Chips(_));
-            let h = if chips { 96.0 } else { ROW_H };
-            let focused = self.keyboard_used && self.focus == Some(ri);
-            let help_y = if r.help.is_empty() { y + 20.0 } else { y + 11.0 };
-            c.text(gfx, r.title, Rect::new(CONTENT_X, help_y, 330.0, 20.0), 14.0, 500, pal.text, Align::Left, Face::Text);
-            if !r.help.is_empty() {
-                let warn = r.id == Id::Shortcut && !app.hotkey_ok;
-                let color = if warn { pal.warning } else { pal.muted };
-                let width = if chips { CONTENT_R - CONTENT_X } else { 330.0 };
-                c.text(gfx, &r.help, Rect::new(CONTENT_X, y + 32.0, width, 18.0), 12.5, 400, color, Align::Left, Face::Text);
+        // Zoom, like in a browser
+        let y = vh - 42.0;
+        let label = percent(self.zoom);
+        for (step, text, x, w) in [(-1, "\u{2212}", 16.0, 30.0), (0, label.as_str(), 48.0, 54.0), (1, "+", 104.0, 30.0)] {
+            let r = Rect::new(x, y, w, 30.0);
+            if self.hover == Some(Hit::Zoom(step)) {
+                c.fill_rrect(r, 7.0, pal.hover);
             }
-            let mid = if chips { y + 66.0 } else { y + ROW_H / 2.0 };
-            let hits = self.draw_control(app, ri, &r.control, mid, focused);
-            self.hits.extend(hits);
-            y += h;
-            if ri + 1 < rows.len() {
-                c.line(gfx, (CONTENT_X, y - 0.5), (CONTENT_R, y - 0.5), 1.0, pal.line);
-            }
+            let size = if step == 0 { 12.5 } else { 17.0 };
+            c.text(gfx, text, r, size, 400, pal.muted, Align::Center, Face::Text);
+            self.hits.push((r, Hit::Zoom(step)));
         }
-        let _ = c.end();
     }
 
-    fn draw_control(&self, app: &UiCtx, ri: usize, control: &Control, mid: f32, focused: bool) -> Vec<(Rect, Hit)> {
-        let pal = &self.pal;
-        let gfx = &app.gfx;
-        let c = &self.canvas;
+    /// The keyboard with the current settings, over something that looks like a page.
+    /// Returns the place it took.
+    fn paint_preview(&mut self, app: &UiCtx, room: Rect) -> Rect {
+        let (c, pal, gfx, s) = (&self.canvas, &self.pal, app.gfx, app.settings);
+        let picking = self.page == KEYS_PAGE;
+        // Hiding keys must not make the others grow, so there is always room for all of them.
+        let full = Shape::new(s).with_every_key();
+        let shape = if picking { full } else { Shape::new(s) };
+        let (pad, (wide, high)) = (18.0, full.size());
+        let key = ((room.w - 2.0 * pad) / wide).min((room.h - 2.0 * pad) / high).floor().max(12.0);
+        let card = Rect::new(room.x, room.y, room.w, (high * key).round() + 2.0 * pad);
+        c.fill_rrect_v(card, 10.0, pal.preview_top, pal.preview_bottom);
+        for i in 0..((card.h - 24.0) / 22.0) as i32 {
+            let w = card.w * [0.86, 0.74, 0.9, 0.52, 0.8][i as usize % 5] - 40.0;
+            c.fill_rrect(Rect::new(card.x + 20.0, card.y + 18.0 + i as f32 * 22.0, w, 7.0), 3.5, pal.preview_ink);
+        }
+        c.stroke_rrect(card, 10.0, 1.0, pal.line);
+        let size = Board::new(0.0, 0.0, key, &shape).panel;
+        let board = Board::new((card.cx() - size.w / 2.0).round(), (card.cy() - size.h / 2.0).round(), key, &shape);
+
+        let hover = match self.hover {
+            Some(Hit::Key(i)) if picking => Some(i),
+            _ => None,
+        };
+        let view = View {
+            main: app.main,
+            hint: app.hint,
+            swapped: app.swapped,
+            shift: false,
+            caps: false,
+            latched: &[],
+            hover,
+            dwell: None,
+            press: &|_| 0.0,
+        };
+        // On the Mouse page the pointer does here what it does to the real keyboard.
+        let effect = if self.page == MOUSE && s.mouse_typing == MouseTyping::Off { s.cursor_effect } else { CursorEffect::Off };
+        let pointer = self.pointer.filter(|(x, y)| card.contains(*x, *y));
+        let touched = pointer.is_some_and(|(x, y)| board.panel.contains(x, y));
+        let opacity = match effect {
+            CursorEffect::Fade if touched => 1.0 - s.clearness,
+            CursorEffect::Move if touched => 0.0,
+            _ => 1.0,
+        };
+        c.set_opacity(s.opacity * opacity);
+        if effect == CursorEffect::Circle {
+            let at = pointer.unwrap_or((board.panel.x + board.panel.w * 0.7, board.panel.cy()));
+            c.push_mask(at, s.circle_size * key / s.key_size, |t| 1.0 - s.clearness * cursor::clearing(t));
+            board.draw(c, gfx, s, &view, app.pal);
+            c.pop_mask();
+            c.set_opacity(1.0);
+            if pointer.is_none() {
+                draw_pointer(c, gfx, at);
+            }
+        } else {
+            board.draw(c, gfx, s, &view, app.pal);
+            c.set_opacity(1.0);
+        }
+
+        if picking {
+            for (i, r) in board.keys.iter().enumerate() {
+                if !key_visible(i, s) {
+                    let color = if hover == Some(i) { pal.text } else { pal.muted };
+                    c.stroke_rrect(r.inset(1.0), 4.0, 1.0, color.alpha(0.45));
+                    let (label, size) = match KEYS[i].kind {
+                        Kind::Char => (app.main.keycap(i, false), 0.34),
+                        _ => (keyboard::group_name(i).into(), 0.2),
+                    };
+                    c.text(gfx, &label, *r, key * size, 400, color.alpha(0.6), Align::Center, Face::Text);
+                }
+                self.hits.push((*r, Hit::Key(i)));
+            }
+        }
+        card
+    }
+
+    fn draw_control(&self, app: &UiCtx, ri: usize, row: &Row, area: Rect, focused: bool, hits: &mut Vec<(Rect, Hit)>) {
+        let (pal, c, gfx) = (&self.pal, &self.canvas, app.gfx);
+        let mid = area.cy();
         let hovered = |part: usize| self.hover == Some(Hit::Control(ri, part));
         let ring = |r: Rect, radius: f32| {
             if focused {
                 c.stroke_rrect(r.inset(-3.0), radius + 3.0, 2.0, pal.accent);
             }
         };
-        let mut hits = Vec::new();
-        match control {
+        let typing = self.local.typing.as_ref().filter(|t| t.id == row.id);
+        let field = |r: Rect, value: &str| {
+            let (width, edge) = if typing.is_some() { (1.5, pal.accent) } else { (1.0, pal.line) };
+            c.fill_rrect(r, 7.0, pal.control);
+            c.stroke_rrect(r, 7.0, width, edge);
+            let text = typing.map_or(value, |t| t.text.as_str());
+            c.push_clip(r.inset(1.0));
+            let w = gfx.measure(text, 13.5, 400);
+            // Long text scrolls so its end, where the caret is, stays in sight.
+            let x = r.x + 11.0 - (w - (r.w - 24.0)).max(0.0);
+            if typing.is_some_and(|t| t.fresh) {
+                c.fill_rrect(Rect::new(x - 2.0, r.cy() - 10.0, w + 4.0, 20.0), 3.0, pal.accent.alpha(0.35));
+            }
+            c.text(gfx, text, Rect::new(x, r.y, w + 4.0, r.h), 13.5, 400, pal.text, Align::Left, Face::Text);
+            if typing.is_some() {
+                c.line(gfx, (x + w + 1.5, r.cy() - 8.0), (x + w + 1.5, r.cy() + 8.0), 1.2, pal.text);
+            }
+            c.pop_clip();
+        };
+        match &row.control {
             Control::Toggle(on) => {
-                let r = Rect::new(CONTENT_R - 44.0, mid - 12.0, 44.0, 24.0);
+                let r = Rect::new(area.x, mid - 12.0, area.w, 24.0);
                 if *on {
                     c.fill_rrect(r, 12.0, pal.accent);
-                    c.circle(r.right() - 12.0, mid, 8.0, pal.on_accent);
+                    c.circle(r.right() - 12.0, mid, 8.5, rgb(0xFFFFFF, 1.0));
                 } else {
-                    c.fill_rrect(r, 12.0, if hovered(0) { pal.hover } else { pal.control });
-                    c.stroke_rrect(r, 12.0, 1.0, pal.control_border.mix(pal.muted, 0.4));
-                    c.circle(r.x + 12.0, mid, 7.0, pal.muted);
+                    c.fill_rrect(r, 12.0, pal.control);
+                    c.stroke_rrect(r, 12.0, 1.5, if hovered(0) { pal.muted } else { pal.faint });
+                    c.circle(r.x + 12.0, mid, 6.5, pal.muted);
                 }
                 ring(r, 12.0);
-                hits.push((r.inset(-4.0), Hit::Control(ri, 0)));
+                hits.push((r.inset(-6.0), Hit::Control(ri, 0)));
             }
             Control::Choice(labels, selected) => {
-                let widths: Vec<f32> = labels.iter().map(|l| gfx.measure(l, 13.0, 500) + 26.0).collect();
-                let total: f32 = widths.iter().sum::<f32>() + 6.0;
-                let outer = Rect::new(CONTENT_R - total, mid - 17.0, total, 34.0);
-                c.fill_rrect(outer, 9.0, pal.control);
-                c.stroke_rrect(outer, 9.0, 1.0, pal.control_border);
+                let outer = Rect::new(area.x, mid - 17.0, control_width(gfx, &row.control), 34.0);
+                c.fill_rrect(outer, 8.0, pal.control);
                 let mut x = outer.x + 3.0;
-                for (i, (label, w)) in labels.iter().zip(&widths).enumerate() {
-                    let seg = Rect::new(x, outer.y + 3.0, *w, 28.0);
+                for (i, label) in labels.iter().enumerate() {
+                    let w = segment_width(gfx, label);
+                    let seg = Rect::new(x, outer.y + 3.0, w, 28.0);
                     if i == *selected {
-                        c.fill_rrect(seg, 7.0, pal.selected.mix(pal.accent, 0.18));
-                    } else if hovered(i) {
-                        c.fill_rrect(seg, 7.0, pal.hover);
+                        c.fill_rrect(seg, 6.0, pal.raised);
+                        c.stroke_rrect(seg, 6.0, 1.0, pal.line);
                     }
-                    let color = if i == *selected { pal.text } else { pal.muted };
-                    c.text(gfx, label, seg, 13.0, if i == *selected { 600 } else { 500 }, color, Align::Center, Face::Text);
+                    let color = if i == *selected || hovered(i) { pal.text } else { pal.muted };
+                    c.text(gfx, label, seg, 13.0, if i == *selected { 600 } else { 400 }, color, Align::Center, Face::Text);
                     hits.push((seg, Hit::Control(ri, i)));
                     x += w;
                 }
-                ring(outer, 9.0);
+                ring(outer, 8.0);
             }
-            Control::Slider { value, min, max, label, .. } => {
-                let track = Rect::new(CONTENT_R - 190.0, mid - 2.0, 182.0, 4.0);
-                let t = ((value - min) / (max - min)).clamp(0.0, 1.0);
-                let kx = track.x + t * track.w;
-                c.fill_rrect(track, 2.0, pal.control_border);
+            Control::Slider { value, range: (min, max), default, label } => {
+                let track = Rect::new(area.right() - 188.0, mid - 2.0, 180.0, 4.0);
+                let at = |v: f32| track.x + ((v - min) / (max - min)).clamp(0.0, 1.0) * track.w;
+                let kx = at(*value);
+                c.fill_rrect(track, 2.0, pal.track);
                 c.fill_rrect(Rect::new(track.x, track.y, kx - track.x, track.h), 2.0, pal.accent);
-                let active = hovered(0) || self.slider.is_some_and(|(i, _)| i == ri);
-                c.circle(kx, mid, if active { 9.0 } else { 8.0 }, pal.accent);
-                c.circle(kx, mid, 3.0, pal.on_accent);
-                c.text(gfx, label, Rect::new(track.x - 92.0, mid - 10.0, 78.0, 20.0), 13.0, 500, pal.muted, Align::Right, Face::Text);
-                ring(Rect::new(track.x - 8.0, mid - 12.0, track.w + 16.0, 24.0), 12.0);
-                hits.push((Rect::new(track.x - 10.0, mid - 14.0, track.w + 20.0, 28.0), Hit::Control(ri, 0)));
+                // A small mark at the normal value. Double-click goes back to it.
+                c.fill_rrect(Rect::new(at(*default) - 1.0, mid + 11.0, 2.0, 4.0), 1.0, pal.faint);
+                let active = hovered(0) || self.drag.is_some_and(|(i, ..)| i == ri);
+                c.circle(kx, mid, 9.5, pal.card);
+                c.circle(kx, mid, if active { 8.5 } else { 7.5 }, pal.accent);
+                c.text(gfx, label, Rect::new(track.x - 90.0, mid - 10.0, 74.0, 20.0), 13.0, 400, pal.muted, Align::Right, Face::Text);
+                let hit = Rect::new(track.x - 10.0, mid - 14.0, track.w + 20.0, 28.0);
+                ring(hit, 12.0);
+                hits.push((hit, Hit::Control(ri, 0)));
             }
             Control::Button(_) | Control::Shortcut(_) => {
-                let (text, accent) = match control {
-                    Control::Shortcut(t) => (t.as_str(), self.capturing),
+                let (text, accent) = match &row.control {
+                    Control::Shortcut(t) => (t.as_str(), self.local.capturing),
                     Control::Button(l) => (*l, false),
-                    _ => return hits,
+                    _ => return,
                 };
-                let w = gfx.measure(text, 13.0, 500) + 32.0;
-                let r = Rect::new(CONTENT_R - w.max(84.0), mid - 16.0, w.max(84.0), 32.0);
-                c.fill_rrect(r, 8.0, if hovered(0) { pal.selected } else { pal.control });
-                c.stroke_rrect(r, 8.0, if accent { 1.5 } else { 1.0 }, if accent { pal.accent } else { pal.control_border });
-                c.text(gfx, text, r, 13.0, 500, if accent { pal.accent } else { pal.text }, Align::Center, Face::Text);
-                ring(r, 8.0);
+                let r = Rect::new(area.x, mid - 16.0, area.w, 32.0);
+                c.fill_rrect(r, 7.0, if hovered(0) { pal.raised } else { pal.control });
+                c.stroke_rrect(r, 7.0, if accent { 1.5 } else { 1.0 }, if accent { pal.accent } else { pal.line });
+                c.text(gfx, text, r, 13.0, 600, if accent { pal.accent } else { pal.text }, Align::Center, Face::Text);
+                ring(r, 7.0);
                 hits.push((r, Hit::Control(ri, 0)));
             }
             Control::Chips(items) => {
-                let mut x = CONTENT_X;
-                for (i, (name, on)) in items.iter().enumerate() {
-                    let w = gfx.measure(name, 13.0, 500) + 28.0;
-                    let r = Rect::new(x, mid - 15.0, w, 30.0);
-                    if *on {
-                        c.fill_rrect(r, 15.0, pal.accent.alpha(0.16));
-                        c.stroke_rrect(r, 15.0, 1.0, pal.accent.alpha(0.7));
-                    } else {
-                        c.fill_rrect(r, 15.0, if hovered(i) { pal.hover } else { pal.control });
-                        c.stroke_rrect(r, 15.0, 1.0, pal.control_border);
-                    }
-                    c.text(gfx, name, r, 13.0, 500, if *on { pal.text } else { pal.muted }, Align::Center, Face::Text);
+                ring(area, 7.0);
+                for (i, ((name, on), r)) in items.iter().zip(chip_places(gfx, items, area)).enumerate() {
+                    c.fill_rrect(r, 7.0, if *on { pal.accent.alpha(0.2) } else { pal.control });
+                    c.stroke_rrect(r, 7.0, 1.0, if *on || hovered(i) { pal.accent.alpha(0.7) } else { pal.line });
+                    let color = if *on { pal.text } else { pal.muted };
+                    c.text(gfx, name, r, 13.0, if *on { 600 } else { 400 }, color, Align::Center, Face::Text);
                     hits.push((r, Hit::Control(ri, i)));
-                    x += w + 8.0;
-                }
-                if focused {
-                    c.stroke_rrect(Rect::new(CONTENT_X - 4.0, mid - 19.0, x - CONTENT_X, 38.0), 19.0, 2.0, pal.accent);
                 }
             }
             Control::Info(text) => {
-                c.text(gfx, text, Rect::new(CONTENT_R - 300.0, mid - 10.0, 300.0, 20.0), 13.0, 500, pal.muted, Align::Right, Face::Text);
+                let r = Rect::new(area.x, mid - 10.0, area.w, 20.0);
+                c.text(gfx, text, r, 13.0, 400, pal.muted, Align::Right, Face::Text);
+            }
+            Control::Text(value) => {
+                let r = Rect::new(area.x, mid - 16.0, area.w, 32.0);
+                field(r, value);
+                ring(r, 7.0);
+                hits.push((r, Hit::Control(ri, 0)));
+            }
+            Control::Presets(all, selected) => {
+                for (i, r) in preset_places(all.len() + 1, area).into_iter().enumerate() {
+                    let tile = Rect::new(r.x, r.y, r.w, r.h - 24.0);
+                    let name = match all.get(i) {
+                        Some(scheme) => {
+                            self.draw_scheme(app, scheme, tile);
+                            &scheme.name
+                        }
+                        None => {
+                            c.fill_rrect(tile, 8.0, if hovered(i) { pal.raised } else { pal.control });
+                            c.stroke_rrect(tile, 8.0, 1.0, pal.line);
+                            c.text(gfx, "+", tile, 22.0, 400, pal.muted, Align::Center, Face::Text);
+                            "Make your own"
+                        }
+                    };
+                    let on = i == *selected;
+                    if on || hovered(i) {
+                        c.stroke_rrect(tile.inset(-3.0), 11.0, 2.0, if on { pal.accent } else { pal.faint });
+                    }
+                    let label = Rect::new(r.x, r.bottom() - 19.0, r.w, 18.0);
+                    c.push_clip(label);
+                    let color = if on { pal.text } else { pal.muted };
+                    c.text(gfx, name, label, 12.5, if on { 600 } else { 400 }, color, Align::Center, Face::Text);
+                    c.pop_clip();
+                    hits.push((r, Hit::Control(ri, i)));
+                }
+                ring(area.inset(-4.0), 8.0);
+            }
+            Control::Swatch(color, open) => {
+                let r = Rect::new(area.right() - 56.0, mid - 14.0, 56.0, 28.0);
+                let code = Rect::new(area.x, mid - 10.0, area.w - 68.0, 20.0);
+                c.text(gfx, &color.to_string(), code, 13.0, 400, pal.muted, Align::Right, Face::Text);
+                c.fill_rrect(r, 7.0, color.color(1.0));
+                c.stroke_rrect(r, 7.0, 1.0, pal.text.alpha(0.2));
+                if *open || hovered(0) {
+                    c.stroke_rrect(r.inset(-3.0), 10.0, 2.0, if *open { pal.accent } else { pal.faint });
+                }
+                ring(r, 7.0);
+                hits.push((area, Hit::Control(ri, 0)));
+            }
+            Control::Picker(color) => {
+                let known = Hex::from_hsv(self.local.hsv) == *color;
+                let [h, sat, val] = if known { self.local.hsv } else { color.hsv() };
+                let side = 120.0;
+                let square = Rect::new(area.x, area.y, area.w - side - 18.0, area.h - 30.0);
+                let (white, black) = (rgb(0xFFFFFF, 1.0), rgb(0x000000, 1.0));
+                c.fill_gradient(square, 7.0, &[(0.0, white), (1.0, Hex::from_hsv([h, 1.0, 1.0]).color(1.0))], true);
+                c.fill_gradient(square, 7.0, &[(0.0, rgb(0, 0.0)), (1.0, black)], false);
+                c.stroke_rrect(square, 7.0, 1.0, pal.line);
+                let knob = |x: f32, y: f32, fill: Hex| {
+                    c.circle(x, y, 9.0, rgb(0x000000, 0.35));
+                    c.circle(x, y, 8.0, white);
+                    c.circle(x, y, 5.5, fill.color(1.0));
+                };
+                knob(square.x + sat * square.w, square.y + (1.0 - val) * square.h, *color);
+                let bar = Rect::new(square.x, area.bottom() - 16.0, square.w, 12.0);
+                let hues: Vec<_> = (0..=6).map(|i| i as f32 / 6.0).map(|t| (t, Hex::from_hsv([t, 1.0, 1.0]).color(1.0))).collect();
+                c.fill_gradient(bar, 6.0, &hues, true);
+                knob(bar.x + h * bar.w, bar.cy(), Hex::from_hsv([h, 1.0, 1.0]));
+
+                let x = area.right() - side;
+                let sample = Rect::new(x, area.y, side, area.h - 48.0);
+                c.fill_rrect(sample, 7.0, color.color(1.0));
+                c.stroke_rrect(sample, 7.0, 1.0, pal.text.alpha(0.2));
+                let code = Rect::new(x, area.bottom() - 36.0, side, 32.0);
+                field(code, &color.to_string());
+                ring(code, 7.0);
+                hits.push((square, Hit::Control(ri, 0)));
+                hits.push((bar.inset(-5.0), Hit::Control(ri, 1)));
+                hits.push((code, Hit::Control(ri, 2)));
             }
         }
-        hits
+    }
+
+    /// A small sample of a color preset: one key with both letters.
+    fn draw_scheme(&self, app: &UiCtx, scheme: &Scheme, tile: Rect) {
+        let (c, gfx) = (&self.canvas, app.gfx);
+        c.fill_rrect(tile, 8.0, scheme.background.color(1.0));
+        c.stroke_rrect(tile, 8.0, 1.0, self.pal.text.alpha(0.14));
+        let key = Rect::new(tile.cx() - 25.0, tile.cy() - 16.0, 50.0, 32.0);
+        c.fill_rrect(key, 6.0, scheme.keys.color(1.0));
+        c.line(gfx, (key.x + 7.0, key.bottom() - 1.5), (key.right() - 7.0, key.bottom() - 1.5), 2.0, scheme.highlight.color(1.0));
+        // The large letter belongs to the language being learned, except while it is swapped.
+        let (learning, known) = if app.swapped { (app.hint, app.main) } else { (app.main, app.hint) };
+        let sample = keyboard::index_of_code("KeyL").unwrap_or(0);
+        let (a, b) = (Rect::new(key.x, key.y, 29.0, 31.0), Rect::new(key.x + 25.0, key.y, 21.0, 31.0));
+        c.text(gfx, &learning.keycap(sample, false), a, 19.0, 600, scheme.learning.color(1.0), Align::Center, Face::Text);
+        c.text(gfx, &known.keycap(sample, false), b, 12.5, 600, scheme.known.color(1.0), Align::Center, Face::Text);
     }
 
     // ---------- input ----------
 
-    fn rows_len(&self, app: &UiCtx) -> usize {
-        rows(self.section, app, self.capturing).len()
-    }
-
-    fn interactive(&self, app: &UiCtx, ri: usize) -> bool {
-        rows(self.section, app, self.capturing).get(ri).is_some_and(|r| !matches!(r.control, Control::Info(_)))
-    }
-
-    fn click(&mut self, app: &mut App, hit: Hit, x: f32) {
+    fn click(&mut self, app: &mut App, hit: Hit, (x, y): (f32, f32), double: bool) {
         match hit {
             Hit::Nav(i) => {
-                self.section = i;
-                self.focus = None;
+                self.go_to(i);
                 self.stop_capture(app);
             }
+            Hit::Zoom(step) => self.zoom_step(app, step),
+            Hit::Key(i) => {
+                // Clicking a key that already is that way brings it back.
+                let (brush, current) = (self.local.brush, app.settings.key_show(i));
+                let show = if current == brush { KeyShow::Shown } else { brush };
+                self.painting = Some(show);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                pages::set_key(app, i, show);
+            }
             Hit::Control(ri, part) => {
-                let rows = rows(self.section, &app.ui_ctx(), self.capturing);
+                let rows = rows(self.page, &app.ui_ctx(), &self.local);
                 let Some(r) = rows.get(ri) else { return };
                 self.focus = Some(ri);
                 match &r.control {
-                    Control::Toggle(_) => act(app, r.id, Act::Toggle),
-                    Control::Choice(..) | Control::Chips(_) => act(app, r.id, Act::Pick(part)),
-                    Control::Button(_) => act(app, r.id, Act::Press),
+                    Control::Toggle(_) => act(app, &mut self.local, r.id, Act::Toggle),
+                    Control::Choice(..) | Control::Chips(_) | Control::Presets(..) => {
+                        act(app, &mut self.local, r.id, Act::Pick(part));
+                    }
+                    Control::Button(_) => act(app, &mut self.local, r.id, Act::Press),
+                    Control::Swatch(..) => {
+                        act(app, &mut self.local, r.id, Act::Press);
+                        self.reveal_picker(app);
+                    }
                     Control::Shortcut(_) => {
-                        if self.capturing {
+                        if self.local.capturing {
                             self.stop_capture(app);
                         } else {
-                            self.capturing = true;
+                            self.local.capturing = true;
                             app.unregister_hotkey();
                         }
                     }
-                    Control::Slider { .. } => {
+                    Control::Text(value) => self.start_typing(r.id, value.clone()),
+                    Control::Picker(color) if part == 2 => self.start_typing(r.id, color.to_string()),
+                    Control::Slider { default, .. } if double => act(app, &mut self.local, r.id, Act::Exact(*default)),
+                    Control::Slider { .. } | Control::Picker(_) => {
                         if let Some((rect, _)) = self.hits.iter().find(|(_, h)| *h == hit) {
-                            let track = Rect::new(rect.x + 10.0, rect.y, rect.w - 20.0, rect.h);
-                            self.slider = Some((ri, track));
+                            // Sliders and the hue bar can be grabbed a little outside of their track.
+                            let track = match &r.control {
+                                Control::Slider { .. } => Rect::new(rect.x + 10.0, rect.y, rect.w - 20.0, rect.h),
+                                _ if part == 1 => rect.inset(5.0),
+                                _ => *rect,
+                            };
+                            self.drag = Some((ri, part, track));
                             unsafe {
                                 SetCapture(self.hwnd);
                             }
-                            self.drag_slider(app, x);
+                            self.drag_to(app, x, y);
                         }
                     }
                     Control::Info(_) => {}
@@ -741,19 +740,109 @@ impl SettingsWindow {
         }
     }
 
-    fn drag_slider(&mut self, app: &mut App, x: f32) {
-        let Some((ri, track)) = self.slider else { return };
-        let rows = rows(self.section, &app.ui_ctx(), self.capturing);
-        let Some(r) = rows.get(ri) else { return };
-        if let Control::Slider { min, max, .. } = r.control {
-            let t = ((x - track.x) / track.w).clamp(0.0, 1.0);
-            act(app, r.id, Act::Set(min + t * (max - min)));
+    /// Scrolls so that a color picker that was just opened can be seen.
+    fn reveal_picker(&mut self, app: &App) {
+        if let Some(i) = rows(self.page, &app.ui_ctx(), &self.local).iter().position(|r| r.id == Id::Picker) {
+            self.focus = Some(i);
+            self.reveal = true;
         }
     }
 
+    pub fn go_to(&mut self, page: usize) {
+        self.page = page;
+        self.focus = None;
+        self.scroll = 0.0;
+        self.local.slot = None;
+    }
+
+    fn drag_to(&mut self, app: &mut App, x: f32, y: f32) {
+        let Some((ri, part, track)) = self.drag else { return };
+        let rows = rows(self.page, &app.ui_ctx(), &self.local);
+        let Some(r) = rows.get(ri) else { return };
+        let (tx, ty) = (((x - track.x) / track.w).clamp(0.0, 1.0), ((y - track.y) / track.h).clamp(0.0, 1.0));
+        match r.control {
+            Control::Slider { range: (min, max), .. } => act(app, &mut self.local, r.id, Act::Set(min + tx * (max - min))),
+            Control::Picker(_) => act(app, &mut self.local, r.id, Act::Spot(part, tx, ty)),
+            _ => {}
+        }
+    }
+
+    // ---------- text fields ----------
+
+    fn start_typing(&mut self, id: Id, text: String) {
+        self.local.typing = Some(Typing { id, text, fresh: true });
+    }
+
+    /// Takes over what was typed.
+    fn finish_typing(&mut self, app: &mut App) {
+        if let Some(t) = self.local.typing.take() {
+            act(app, &mut self.local, t.id, Act::Text(&t.text));
+        }
+    }
+
+    fn type_char(&mut self, app: &mut App, code: u32) {
+        const BACKSPACE: u32 = 0x08;
+        const PASTE: u32 = 0x16;
+        const MAX_LEN: usize = 24;
+        let Some(t) = &mut self.local.typing else { return };
+        let mut insert = String::new();
+        match code {
+            BACKSPACE => {}
+            PASTE => insert = platform::clipboard_text(self.hwnd).unwrap_or_default().trim().to_string(),
+            _ => insert.extend(char::from_u32(code)),
+        }
+        insert.retain(|c| !c.is_control());
+        if insert.is_empty() && code != BACKSPACE {
+            return;
+        }
+        if std::mem::take(&mut t.fresh) {
+            t.text.clear();
+        } else if code == BACKSPACE {
+            t.text.pop();
+        }
+        let room = MAX_LEN.saturating_sub(t.text.chars().count());
+        t.text.extend(insert.chars().take(room));
+        // A complete color code shows its color right away.
+        if t.id == Id::Picker {
+            let text = t.text.clone();
+            act(app, &mut self.local, Id::Picker, Act::Text(&text));
+        }
+    }
+
+    /// Zooms in (1), out (-1) or back to automatic (0), and resizes the window to match.
+    fn zoom_step(&mut self, app: &mut App, step: i32) {
+        let mut outer = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut outer);
+        }
+        let (cx, cy) = ((outer.left + outer.right) / 2, (outer.top + outer.bottom) / 2);
+        let mon = platform::monitor_at(cx, cy);
+        let wa = mon.work;
+        // No larger than what still fits this screen.
+        let k = self.dpi as f32 / 96.0;
+        let fits = ((wa.right - wa.left) as f32 / k / MIN_SIZE.0).min(((wa.bottom - wa.top) as f32 / k - 40.0) / MIN_SIZE.1);
+        let tenths = (self.zoom * 10.0).round() as i32;
+        let zoom = if step == 0 { auto_zoom(&mon) } else { (tenths + step) as f32 / 10.0 };
+        let zoom = zoom.min(fits).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+        app.settings.ui_zoom = (step != 0).then_some(zoom);
+        app.schedule_save();
+        let units = (self.canvas.w as f32 / self.scale(), self.canvas.h as f32 / self.scale());
+        self.zoom = zoom;
+        if !unsafe { IsZoomed(self.hwnd) }.as_bool() {
+            let (w, h) = outer_size(units, self.dpi, zoom);
+            let (w, h) = (w.min(wa.right - wa.left), h.min(wa.bottom - wa.top));
+            let x = (cx - w / 2).clamp(wa.left, wa.right - w);
+            let y = (cy - h / 2).clamp(wa.top, wa.bottom - h);
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        self.resize();
+    }
+
     fn stop_capture(&mut self, app: &mut App) {
-        if self.capturing {
-            self.capturing = false;
+        if self.local.capturing {
+            self.local.capturing = false;
             app.register_hotkey();
         }
     }
@@ -774,7 +863,7 @@ impl SettingsWindow {
         if !(hotkey.ctrl || hotkey.alt || hotkey.win) {
             return; // Needs Ctrl, Alt or Win so it never blocks normal typing.
         }
-        self.capturing = false;
+        self.local.capturing = false;
         let old = app.settings.clone();
         app.settings.hotkey = hotkey;
         app.settings_changed(&old);
@@ -786,52 +875,76 @@ impl SettingsWindow {
     }
 
     fn key(&mut self, app: &mut App, vk: u32) {
-        if self.capturing {
+        if self.local.capturing {
             self.capture_key(app, vk);
             return;
         }
-        self.keyboard_used = true;
+        if self.local.typing.is_some() {
+            match VIRTUAL_KEY(vk as u16) {
+                VK_RETURN | VK_TAB => self.finish_typing(app),
+                VK_ESCAPE => self.local.typing = None,
+                _ => {} // The rest arrives as WM_CHAR.
+            }
+            return;
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
-        let n = self.rows_len(&app.ui_ctx());
         let k = VIRTUAL_KEY(vk as u16);
-        if k == VK_ESCAPE {
-            unsafe {
+        match k {
+            VK_ESCAPE => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                return;
+            },
+            VK_OEM_PLUS | VK_ADD if ctrl => return self.zoom_step(app, 1),
+            VK_OEM_MINUS | VK_SUBTRACT if ctrl => return self.zoom_step(app, -1),
+            VK_0 | VK_NUMPAD0 if ctrl => return self.zoom_step(app, 0),
+            VK_TAB if ctrl => {
+                let n = PAGES.len();
+                return self.go_to((self.page + if shift { n - 1 } else { 1 }) % n);
             }
-        } else if (k == VK_TAB && ctrl) || k == VK_NEXT || k == VK_PRIOR {
-            let back = shift || k == VK_PRIOR;
-            self.section = (self.section + if back { SECTIONS.len() - 1 } else { 1 }) % SECTIONS.len();
-            self.focus = None;
-        } else if k == VK_TAB || k == VK_DOWN || k == VK_UP {
+            VK_NEXT => self.scroll += 300.0,
+            VK_PRIOR => self.scroll -= 300.0,
+            _ => {}
+        }
+        let rows = rows(self.page, &app.ui_ctx(), &self.local);
+        let n = rows.len();
+        if matches!(k, VK_TAB | VK_DOWN | VK_UP) {
+            self.keyboard_used = true;
             let back = (k == VK_TAB && shift) || k == VK_UP;
             let mut f = self.focus.unwrap_or(if back { n } else { usize::MAX });
             for _ in 0..n {
                 f = if back { (f + n - 1) % n } else { f.wrapping_add(1) % n };
-                if self.interactive(&app.ui_ctx(), f) {
+                if !matches!(rows[f].control, Control::Info(_)) {
                     break;
                 }
             }
             self.focus = Some(f);
-        } else if let Some(f) = self.focus {
-            let rows = rows(self.section, &app.ui_ctx(), false);
-            let Some(r) = rows.get(f) else { return };
-            match (&r.control, k) {
-                (Control::Choice(..) | Control::Slider { .. }, VK_LEFT) => act(app, r.id, Act::Step(-1)),
-                (Control::Choice(..) | Control::Slider { .. }, VK_RIGHT) => act(app, r.id, Act::Step(1)),
-                (Control::Toggle(_), VK_SPACE | VK_RETURN | VK_LEFT | VK_RIGHT) => act(app, r.id, Act::Toggle),
-                (Control::Button(_), VK_SPACE | VK_RETURN) => act(app, r.id, Act::Press),
-                (Control::Shortcut(_), VK_SPACE | VK_RETURN) => {
-                    self.capturing = true;
-                    app.unregister_hotkey();
-                }
-                // Number keys 1..9 toggle the chips in order.
-                (Control::Chips(items), _) if (0x31..0x31 + items.len() as u16).contains(&k.0) => {
-                    act(app, r.id, Act::Pick((k.0 - 0x31) as usize));
-                }
-                _ => {}
-            }
+            self.reveal = true;
+            return;
         }
+        let Some(r) = self.focus.and_then(|f| rows.get(f)) else { return };
+        match (&r.control, k) {
+            (Control::Choice(..) | Control::Slider { .. } | Control::Presets(..), VK_LEFT) => {
+                act(app, &mut self.local, r.id, Act::Step(-1))
+            }
+            (Control::Choice(..) | Control::Slider { .. } | Control::Presets(..), VK_RIGHT) => {
+                act(app, &mut self.local, r.id, Act::Step(1))
+            }
+            (Control::Toggle(_), VK_SPACE | VK_RETURN | VK_LEFT | VK_RIGHT) => act(app, &mut self.local, r.id, Act::Toggle),
+            (Control::Text(value), VK_RETURN) => self.start_typing(r.id, value.clone()),
+            (Control::Picker(color), VK_RETURN) => self.start_typing(r.id, color.to_string()),
+            (Control::Button(_) | Control::Swatch(..), VK_SPACE | VK_RETURN) => act(app, &mut self.local, r.id, Act::Press),
+            (Control::Shortcut(_), VK_SPACE | VK_RETURN) => {
+                self.local.capturing = true;
+                app.unregister_hotkey();
+            }
+            // Number keys 1..9 toggle the chips in order.
+            (Control::Chips(items), _) if (0x31..0x31 + items.len() as u16).contains(&k.0) => {
+                act(app, &mut self.local, r.id, Act::Pick((k.0 - 0x31) as usize));
+            }
+            _ => return,
+        }
+        self.keyboard_used = true;
     }
 
     fn handle(&mut self, app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -847,12 +960,21 @@ impl SettingsWindow {
                 unsafe {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(self.hwnd, &mut ps);
-                    let _ = BitBlt(hdc, 0, 0, self.canvas.w, self.canvas.h, Some(self.canvas.dc()), 0, 0, SRCCOPY);
+                    let _ = BitBlt(hdc, 0, 0, self.canvas.w, self.canvas.h, Some(self.canvas.dib().dc()), 0, 0, SRCCOPY);
                     let _ = EndPaint(self.hwnd, &ps);
                 }
                 return Some(LRESULT(0));
             }
+            WM_REPAINT => {
+                self.invalidate();
+                return Some(LRESULT(0));
+            }
             WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_GETMINMAXINFO => {
+                let (w, h) = outer_size(MIN_SIZE, self.dpi, self.zoom);
+                unsafe { (*(lparam.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: w, y: h } };
+                return Some(LRESULT(0));
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = pos();
                 if !self.tracking {
@@ -867,12 +989,21 @@ impl SettingsWindow {
                     }
                     self.tracking = true;
                 }
-                if self.slider.is_some() {
-                    self.drag_slider(app, x);
+                if self.drag.is_some() {
+                    self.drag_to(app, x, y);
                     self.invalidate();
                     return Some(LRESULT(0));
                 }
                 let hit = self.hit(x, y);
+                if let (Some(show), Some(Hit::Key(i))) = (self.painting, hit) {
+                    pages::set_key(app, i, show);
+                    self.invalidate();
+                }
+                let before = self.pointer.replace((x, y));
+                let over = |p: Option<(f32, f32)>| p.is_some_and(|(x, y)| self.preview.contains(x, y));
+                if self.page == MOUSE && (over(self.pointer) || over(before)) {
+                    self.invalidate();
+                }
                 if hit != self.hover {
                     self.hover = hit;
                     self.invalidate();
@@ -880,21 +1011,33 @@ impl SettingsWindow {
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                if self.hover.take().is_some() {
+                if self.hover.take().is_some() | self.pointer.take().is_some() {
                     self.invalidate();
                 }
             }
-            WM_LBUTTONDOWN => {
+            WM_MOUSEWHEEL => {
+                const WITH_CTRL: usize = 0x0008;
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                if wparam.0 & WITH_CTRL != 0 {
+                    self.zoom_step(app, if delta > 0.0 { 1 } else { -1 });
+                } else {
+                    self.scroll = (self.scroll - delta * 70.0).clamp(0.0, self.max_scroll);
+                }
+                self.invalidate();
+                return Some(LRESULT(0));
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, y) = pos();
                 self.keyboard_used = false;
+                self.finish_typing(app);
                 if let Some(hit) = self.hit(x, y) {
-                    self.click(app, hit, x);
+                    self.click(app, hit, (x, y), msg == WM_LBUTTONDBLCLK);
                 } else {
                     self.stop_capture(app);
                 }
                 self.invalidate();
             }
-            WM_LBUTTONUP if self.slider.take().is_some() => {
+            WM_LBUTTONUP if self.drag.take().is_some() | self.painting.take().is_some() => {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -909,17 +1052,22 @@ impl SettingsWindow {
                 return Some(LRESULT(1));
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let vk = wparam.0 as u32;
-                if msg == WM_SYSKEYDOWN && !self.capturing && vk == VK_F4.0 as u32 {
-                    return None;
+                if msg == WM_SYSKEYDOWN && !self.local.capturing {
+                    return None; // Alt combinations belong to Windows (Alt+F4, Alt+Space).
                 }
-                self.key(app, vk);
+                self.key(app, wparam.0 as u32);
                 self.invalidate();
                 return Some(LRESULT(0));
             }
-            WM_SYSCHAR if self.capturing => return Some(LRESULT(0)),
+            WM_CHAR if self.local.typing.is_some() => {
+                self.type_char(app, wparam.0 as u32);
+                self.invalidate();
+                return Some(LRESULT(0));
+            }
+            WM_SYSCHAR if self.local.capturing => return Some(LRESULT(0)),
             WM_KILLFOCUS => {
                 self.stop_capture(app);
+                self.finish_typing(app);
                 self.invalidate();
             }
             WM_DPICHANGED => {
@@ -931,11 +1079,10 @@ impl SettingsWindow {
                 self.resize();
                 return Some(LRESULT(0));
             }
-            WM_SIZE => {
-                self.resize();
-            }
+            WM_SIZE if wparam.0 as u32 != SIZE_MINIMIZED => self.resize(),
             WM_CLOSE => {
                 self.stop_capture(app);
+                self.finish_typing(app);
                 return Some(LRESULT(0)); // handled by the caller, which destroys the window
             }
             _ => {}
@@ -943,43 +1090,112 @@ impl SettingsWindow {
         None
     }
 
+    /// Matches the canvas to the window and zoom.
     fn resize(&mut self) {
         let mut client = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut client);
         }
-        if self.canvas.resize(client.right, client.bottom).is_ok() {
-            self.canvas.set_dpi(self.dpi);
-        }
+        let _ = self.canvas.resize(client.right, client.bottom);
+        self.canvas.set_dpi(96.0 * self.scale());
         self.invalidate();
     }
 }
 
+fn segment_width(gfx: &Gfx, label: &str) -> f32 {
+    (gfx.measure(label, 13.0, 600) + 24.0).ceil()
+}
+
+fn control_width(gfx: &Gfx, control: &Control) -> f32 {
+    let button = |l: &str| (gfx.measure(l, 13.0, 600) + 30.0).max(84.0);
+    match control {
+        Control::Toggle(_) => 44.0,
+        Control::Choice(labels, _) => labels.iter().map(|l| segment_width(gfx, l)).sum::<f32>() + 6.0,
+        Control::Slider { .. } => 270.0,
+        Control::Button(l) => button(l),
+        Control::Shortcut(l) => button(l),
+        Control::Info(t) => gfx.measure(t, 13.0, 400).ceil(),
+        Control::Text(_) => 200.0,
+        Control::Swatch(..) => 140.0,
+        Control::Chips(_) | Control::Presets(..) | Control::Picker(_) => 0.0,
+    }
+}
+
+/// The height of controls that need the full width of the card, and so go below the text.
+fn height_below(gfx: &Gfx, control: &Control, width: f32) -> Option<f32> {
+    let area = Rect::new(0.0, 0.0, width, 0.0);
+    let end = |places: Vec<Rect>| places.last().map(|r| r.bottom());
+    match control {
+        Control::Chips(items) => end(chip_places(gfx, items, area)),
+        Control::Presets(all, _) => end(preset_places(all.len() + 1, area)),
+        Control::Picker(_) => Some(170.0),
+        Control::Choice(..) if control_width(gfx, control) > width * 0.5 => Some(34.0),
+        _ => None,
+    }
+}
+
+/// Places boxes next to each other, starting a new line when one is full.
+fn flow(widths: impl Iterator<Item = f32>, height: f32, gap: f32, area: Rect) -> Vec<Rect> {
+    let (mut x, mut y) = (area.x, area.y);
+    let place = |w: f32| {
+        if x > area.x && x + w > area.right() + 0.5 {
+            (x, y) = (area.x, y + height + gap);
+        }
+        let r = Rect::new(x, y, w, height);
+        x += w + gap;
+        r
+    };
+    widths.map(place).collect()
+}
+
+fn chip_places(gfx: &Gfx, items: &[(&str, bool)], area: Rect) -> Vec<Rect> {
+    flow(items.iter().map(|(name, _)| segment_width(gfx, name)), 30.0, 8.0, area)
+}
+
+fn preset_places(count: usize, area: Rect) -> Vec<Rect> {
+    const GAP: f32 = 12.0;
+    let columns = ((area.w + GAP) / (104.0 + GAP)).floor().max(1.0);
+    let w = ((area.w + GAP) / columns - GAP).floor();
+    flow(std::iter::repeat_n(w, count), 82.0, GAP, area)
+}
+
+fn draw_pointer(c: &Canvas, gfx: &Gfx, (x, y): (f32, f32)) {
+    let shape =
+        [(0.0, 0.0), (0.0, 15.0), (3.6, 11.6), (6.4, 17.6), (8.8, 16.5), (6.1, 10.7), (11.0, 10.5)].map(|(dx, dy)| (x + dx, y + dy));
+    c.polyline(gfx, &shape, true, 4.0, rgb(0x000000, 0.65));
+    c.polyline(gfx, &shape, true, 1.8, rgb(0xFFFFFF, 1.0));
+}
+
 unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut reached = false;
     let handled = crate::app::with_app(|app| {
         let mut win = app.settings_win.take()?;
         if win.hwnd != hwnd {
             app.settings_win = Some(win);
             return None;
         }
+        reached = true;
         let result = win.handle(app, msg, wparam, lparam);
         if msg == WM_CLOSE {
             win.destroy();
             app.settings_closed();
             return result;
         }
-        let refresh = matches!(msg, WM_LBUTTONDOWN | WM_KEYDOWN | WM_SYSKEYDOWN);
         if win.light != app.light {
             win.set_theme(app.light);
         }
         app.settings_win = Some(win);
-        if refresh {
-            app.redraw();
-        }
         result
     });
-    match handled.flatten() {
-        Some(r) => r,
-        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    if let Some(Some(r)) = handled {
+        return r;
     }
+    let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    if msg == WM_PAINT && !reached {
+        // The app was busy, so nothing was drawn, yet Windows now thinks it was.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_REPAINT, WPARAM(0), LPARAM(0));
+        }
+    }
+    result
 }

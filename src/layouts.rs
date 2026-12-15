@@ -69,28 +69,36 @@ impl Layout {
         Ok(Layout { native_name: file.native_name.unwrap_or_else(|| file.name.clone()), name: file.name, language, legends })
     }
 
+    /// The US layout, as printed on the keycaps.
+    pub fn us() -> Layout {
+        let legends = KEYS.iter().map(|k| (k.us.0.to_string(), k.us.1.to_string())).collect();
+        Layout { name: "English".into(), native_name: "English".into(), language: "en".into(), legends }
+    }
+
+    /// A layout from pairs of (normal, with Shift), one per entry in `KEYS`.
+    pub fn from_legends(name: String, language: String, legends: Vec<(String, String)>) -> Layout {
+        debug_assert_eq!(legends.len(), KEYS.len());
+        Layout { native_name: name.clone(), name, language, legends }
+    }
+
+    /// How this key would be printed on a keycap: letters as capitals.
+    pub fn keycap(&self, index: usize, shift: bool) -> String {
+        let (base, shifted) = &self.legends[index];
+        if is_letter(base) { upper(base) } else { if shift { shifted } else { base }.clone() }
+    }
+
     /// The character this key types, honoring Shift and Caps Lock like Windows does.
     pub fn legend(&self, index: usize, shift: bool, caps: bool) -> &str {
         let (base, shifted) = &self.legends[index];
         if is_letter(base) {
+            // Scripts without capitals (Arabic, for one) ignore Caps Lock.
+            let caps = caps && upper(base) == *shifted && shifted != base;
             if shift != caps { shifted } else { base }
         } else if shift {
             shifted
         } else {
             base
         }
-    }
-}
-
-/// The US legend printed on the physical key, shown as an uppercase keycap letter.
-pub fn us_legend(index: usize, shift: bool) -> String {
-    let (base, shifted) = KEYS[index].us;
-    if is_letter(base) {
-        base.to_uppercase()
-    } else if shift {
-        shifted.to_string()
-    } else {
-        base.to_string()
     }
 }
 

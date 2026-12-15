@@ -3,15 +3,17 @@
 //! Software rendering is used on purpose: the overlay is small and redraws only when
 //! something changes, so it never needs a GPU device (which would cost far more memory).
 
-use std::cell::RefCell;
+use crate::settings::Font;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
-use windows::core::{BOOL, HSTRING, Result, w};
+use windows::core::{BOOL, HSTRING, Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -86,6 +88,10 @@ pub enum Align {
 pub enum Face {
     Text,
     Display,
+    /// The font chosen for the letters on the keys.
+    Letter(Font),
+    /// The symbol font that ships with Windows.
+    Icon,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
@@ -101,6 +107,7 @@ pub struct Gfx {
     pub dw: IDWriteFactory,
     text_family: HSTRING,
     display_family: HSTRING,
+    icon_family: HSTRING,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
     round: ID2D1StrokeStyle,
 }
@@ -133,6 +140,7 @@ impl Gfx {
             Ok(Gfx {
                 text_family: pick("Segoe UI Variable Text"),
                 display_family: pick("Segoe UI Variable Display"),
+                icon_family: HSTRING::from("Segoe MDL2 Assets"),
                 d2d,
                 dw,
                 formats: RefCell::new(HashMap::new()),
@@ -148,7 +156,11 @@ impl Gfx {
         }
         let family = match face {
             Face::Text => &self.text_family,
-            Face::Display => &self.display_family,
+            Face::Display | Face::Letter(Font::Segoe) => &self.display_family,
+            Face::Letter(Font::Bahnschrift) => &HSTRING::from("Bahnschrift"),
+            Face::Letter(Font::Consolas) => &HSTRING::from("Consolas"),
+            Face::Letter(Font::Georgia) => &HSTRING::from("Georgia"),
+            Face::Icon => &self.icon_family,
         };
         let f = unsafe {
             let f = self.dw.CreateTextFormat(
@@ -177,6 +189,29 @@ impl Gfx {
         Ok(f)
     }
 
+    fn paragraph(&self, text: &str, size: f32, weight: i32, width: f32) -> Result<IDWriteTextLayout> {
+        let w: Vec<u16> = text.encode_utf16().collect();
+        let fmt = self.format(size, weight, Align::Left, Face::Text)?;
+        unsafe {
+            let layout = self.dw.CreateTextLayout(&w, &fmt, width.max(1.0), 10_000.0)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            Ok(layout)
+        }
+    }
+
+    /// Height of wrapped text.
+    pub fn paragraph_height(&self, text: &str, size: f32, weight: i32, width: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut m = DWRITE_TEXT_METRICS::default();
+        match self.paragraph(text, size, weight, width).and_then(|l| unsafe { l.GetMetrics(&mut m) }) {
+            Ok(()) => m.height,
+            Err(_) => size * 1.33,
+        }
+    }
+
     /// Width of a single line of text, in the same units as `size`.
     pub fn measure(&self, text: &str, size: f32, weight: i32) -> f32 {
         let w: Vec<u16> = text.encode_utf16().collect();
@@ -191,55 +226,29 @@ impl Gfx {
     }
 }
 
-/// An off-screen 32-bit bitmap with a Direct2D render target bound to it.
-pub struct Canvas {
+/// A 32-bit bitmap in memory (BGRA, premultiplied, rows from top to bottom).
+pub struct Dib {
     pub w: i32,
     pub h: i32,
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
-    bits: *mut u8,
-    rt: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
-    gradient: RefCell<Option<((Color, Color), ID2D1LinearGradientBrush)>>,
+    bits: *mut u32,
 }
 
-impl Canvas {
-    /// `opaque` canvases allow ClearType text; transparent ones use grayscale.
-    pub fn new(gfx: &Gfx, w: i32, h: i32, opaque: bool) -> Result<Canvas> {
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: if opaque { D2D1_ALPHA_MODE_IGNORE } else { D2D1_ALPHA_MODE_PREMULTIPLIED },
-                },
-                ..Default::default()
-            };
-            let rt = gfx.d2d.CreateDCRenderTarget(&props)?;
-            rt.SetTextAntialiasMode(if opaque { D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE } else { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE });
-            let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-            let mut c = Canvas {
-                w: 0,
-                h: 0,
-                dc,
-                bmp: HBITMAP::default(),
-                old: HGDIOBJ::default(),
-                bits: std::ptr::null_mut(),
-                rt,
-                brush,
-                gradient: RefCell::new(None),
-            };
-            c.resize(w, h)?;
-            Ok(c)
-        }
+impl Default for Dib {
+    fn default() -> Dib {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        Dib { w: 0, h: 0, dc, bmp: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut() }
     }
+}
 
-    pub fn resize(&mut self, w: i32, h: i32) -> Result<()> {
+impl Dib {
+    /// Returns whether a new bitmap was needed.
+    pub fn resize(&mut self, w: i32, h: i32) -> Result<bool> {
         let (w, h) = (w.max(1), h.max(1));
         if w == self.w && h == self.h {
-            return Ok(());
+            return Ok(false);
         }
         unsafe {
             let bi = BITMAPINFO {
@@ -262,38 +271,142 @@ impl Canvas {
                 let _ = DeleteObject(self.bmp.into());
             }
             self.bmp = bmp;
-            self.bits = bits as *mut u8;
-            self.w = w;
-            self.h = h;
-            self.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+            self.bits = bits as *mut u32;
         }
-        Ok(())
+        (self.w, self.h) = (w, h);
+        Ok(true)
     }
 
     pub fn dc(&self) -> HDC {
         self.dc
     }
 
+    pub fn pixels(&self) -> &[u32] {
+        if self.bits.is_null() {
+            return &[];
+        }
+        // The bitmap lives as long as `self`, and GDI is done with it after the flush.
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(self.bits, (self.w * self.h) as usize)
+        }
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        if self.bits.is_null() {
+            return &mut [];
+        }
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize)
+        }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old.is_invalid() {
+                SelectObject(self.dc, self.old);
+            }
+            if !self.bmp.is_invalid() {
+                let _ = DeleteObject(self.bmp.into());
+            }
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// An off-screen bitmap with a Direct2D render target bound to it.
+pub struct Canvas {
+    pub w: i32,
+    pub h: i32,
+    dib: Dib,
+    rt: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    gradient: RefCell<Option<((Color, Color), ID2D1LinearGradientBrush)>>,
+    opacity: Cell<f32>,
+    opaque: bool,
+}
+
+impl Canvas {
+    /// `opaque` canvases allow ClearType text; transparent ones use grayscale.
+    pub fn new(gfx: &Gfx, w: i32, h: i32, opaque: bool) -> Result<Canvas> {
+        unsafe {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: if opaque { D2D1_ALPHA_MODE_IGNORE } else { D2D1_ALPHA_MODE_PREMULTIPLIED },
+                },
+                ..Default::default()
+            };
+            let rt = gfx.d2d.CreateDCRenderTarget(&props)?;
+            rt.SetTextAntialiasMode(if opaque { D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE } else { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE });
+            let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+            let mut c =
+                Canvas { w: 0, h: 0, dib: Dib::default(), rt, brush, gradient: RefCell::new(None), opacity: Cell::new(1.0), opaque };
+            c.resize(w, h)?;
+            Ok(c)
+        }
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) -> Result<()> {
+        if self.dib.resize(w, h)? {
+            (self.w, self.h) = (self.dib.w, self.dib.h);
+            unsafe { self.rt.BindDC(self.dib.dc(), &RECT { left: 0, top: 0, right: self.w, bottom: self.h })? };
+        }
+        Ok(())
+    }
+
+    pub fn dib(&self) -> &Dib {
+        &self.dib
+    }
+
     /// A copy of the pixels (BGRA, premultiplied, top-down rows). Used by tests.
     #[cfg(test)]
     pub fn pixels(&self) -> Vec<u8> {
-        unsafe {
-            let _ = GdiFlush();
-            std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize).to_vec()
-        }
+        self.dib.pixels().iter().flat_map(|p| p.to_le_bytes()).collect()
     }
 
     /// After this, drawing coordinates are in DIPs (1/96 inch) instead of pixels.
-    pub fn set_dpi(&self, dpi: u32) {
-        unsafe { self.rt.SetDpi(dpi as f32, dpi as f32) }
+    pub fn set_dpi(&self, dpi: f32) {
+        unsafe { self.rt.SetDpi(dpi, dpi) }
     }
 
-    pub fn begin(&self, clear: Color) {
+    pub fn begin(&self) {
         unsafe {
             self.rt.BeginDraw();
             self.rt.SetTransform(&Matrix3x2::identity());
-            self.rt.Clear(Some(&clear.d2d()));
         }
+    }
+
+    /// Fills everything (inside the current clip) with one color, replacing what was there.
+    pub fn clear(&self, c: Color) {
+        unsafe { self.rt.Clear(Some(&c.d2d())) }
+    }
+
+    /// Limits drawing to a rectangle until `pop_clip`.
+    pub fn push_clip(&self, r: Rect) {
+        unsafe { self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED) }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe { self.rt.PopAxisAlignedClip() }
+    }
+
+    /// Multiplies the alpha of everything drawn from now on.
+    pub fn set_opacity(&self, opacity: f32) {
+        self.opacity.set(opacity);
+    }
+
+    /// Starts over with a fresh drawing surface of the same size.
+    pub fn recreate(&mut self, gfx: &Gfx) -> Result<()> {
+        let (mut x, mut y) = (0.0, 0.0);
+        unsafe { self.rt.GetDpi(&mut x, &mut y) };
+        *self = Canvas::new(gfx, self.w, self.h, self.opaque)?;
+        self.set_dpi(x);
+        Ok(())
     }
 
     pub fn end(&self) -> Result<()> {
@@ -301,7 +414,7 @@ impl Canvas {
     }
 
     fn solid(&self, c: Color) -> &ID2D1SolidColorBrush {
-        unsafe { self.brush.SetColor(&c.d2d()) };
+        unsafe { self.brush.SetColor(&c.alpha(self.opacity.get()).d2d()) };
         &self.brush
     }
 
@@ -325,12 +438,8 @@ impl Canvas {
         }
         let mut cache = self.gradient.borrow_mut();
         if cache.as_ref().is_none_or(|(k, _)| *k != (top, bottom)) {
-            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: top.d2d() }, D2D1_GRADIENT_STOP { position: 1.0, color: bottom.d2d() }];
-            let brush = unsafe {
-                self.rt
-                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                    .and_then(|s| self.rt.CreateLinearGradientBrush(&Default::default(), None, &s))
-            };
+            let stops = self.stops(&[(0.0, top), (1.0, bottom)]);
+            let brush = stops.and_then(|s| unsafe { self.rt.CreateLinearGradientBrush(&Default::default(), None, &s) });
             match brush {
                 Ok(b) => *cache = Some(((top, bottom), b)),
                 Err(_) => return self.fill_rrect(r, radius, top),
@@ -338,9 +447,61 @@ impl Canvas {
         }
         let (_, brush) = cache.as_ref().unwrap();
         unsafe {
+            brush.SetOpacity(self.opacity.get());
             brush.SetStartPoint(Vector2 { x: r.x, y: r.y });
             brush.SetEndPoint(Vector2 { x: r.x, y: r.bottom() });
             self.rt.FillRoundedRectangle(&Self::rrect(r, radius), brush);
+        }
+    }
+
+    fn stops(&self, stops: &[(f32, Color)]) -> Result<ID2D1GradientStopCollection> {
+        let stops: Vec<_> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: c.d2d() }).collect();
+        unsafe { self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
+    }
+
+    /// Fills with any number of colors, from left to right or from top to bottom.
+    pub fn fill_gradient(&self, r: Rect, radius: f32, colors: &[(f32, Color)], across: bool) {
+        let end = if across { Vector2 { x: r.right(), y: r.y } } else { Vector2 { x: r.x, y: r.bottom() } };
+        let points = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { x: r.x, y: r.y }, endPoint: end };
+        let brush = self.stops(colors).and_then(|s| unsafe { self.rt.CreateLinearGradientBrush(&points, None, &s) });
+        if let Ok(brush) = brush {
+            unsafe { self.rt.FillRoundedRectangle(&Self::rrect(r, radius), &brush) }
+        }
+    }
+
+    /// Everything drawn until `pop_mask` gets an opacity that depends on the distance from a
+    /// point: `alpha(0)` there, `alpha(1)` at the radius and beyond.
+    pub fn push_mask(&self, center: (f32, f32), radius: f32, alpha: impl Fn(f32) -> f32) {
+        let stops: Vec<_> = (0..=24).map(|i| i as f32 / 24.0).map(|t| (t, rgb(0, alpha(t)))).collect();
+        let circle = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: Vector2 { x: center.0, y: center.1 },
+            gradientOriginOffset: Vector2::default(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let brush = self.stops(&stops).and_then(|s| unsafe { self.rt.CreateRadialGradientBrush(&circle, None, &s) });
+        let brush = brush.and_then(|b| b.cast::<ID2D1Brush>()).ok();
+        let everything = D2D_RECT_F { left: f32::MIN, top: f32::MIN, right: f32::MAX, bottom: f32::MAX };
+        let mut layer = D2D1_LAYER_PARAMETERS {
+            contentBounds: everything,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(brush),
+            ..Default::default()
+        };
+        unsafe {
+            self.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.rt.PushLayer(&layer, None);
+            ManuallyDrop::drop(&mut layer.opacityBrush);
+        }
+    }
+
+    pub fn pop_mask(&self) {
+        unsafe {
+            self.rt.PopLayer();
+            if self.opaque {
+                self.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            }
         }
     }
 
@@ -383,6 +544,15 @@ impl Canvas {
         unsafe { self.rt.DrawText(&w, &fmt, &r.d2d(), self.solid(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) }
     }
 
+    /// Left-aligned text that wraps at `width`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paragraph(&self, gfx: &Gfx, s: &str, at: (f32, f32), width: f32, size: f32, weight: i32, c: Color) {
+        if let Ok(layout) = gfx.paragraph(s, size, weight, width) {
+            let at = Vector2 { x: at.0, y: at.1 };
+            unsafe { self.rt.DrawTextLayout(at, &layout, self.solid(c), D2D1_DRAW_TEXT_OPTIONS_NONE) }
+        }
+    }
+
     /// Scales everything drawn after this call around (cx, cy). Use `reset` to undo.
     pub fn scale_around(&self, cx: f32, cy: f32, s: f32) {
         unsafe { self.rt.SetTransform(&Matrix3x2::scale_around(s, s, Vector2 { x: cx, y: cy })) }
@@ -390,19 +560,5 @@ impl Canvas {
 
     pub fn reset(&self) {
         unsafe { self.rt.SetTransform(&Matrix3x2::identity()) }
-    }
-}
-
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.old.is_invalid() {
-                SelectObject(self.dc, self.old);
-            }
-            if !self.bmp.is_invalid() {
-                let _ = DeleteObject(self.bmp.into());
-            }
-            let _ = DeleteDC(self.dc);
-        }
     }
 }
