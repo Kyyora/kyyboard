@@ -14,10 +14,12 @@ use crate::platform;
 use crate::settings::*;
 use crate::theme;
 use crate::update::{self, Status};
+use crate::windows_keyboards::{Available, Catalog, Installed};
 
 /// Name and Segoe MDL2 icon.
-pub const PAGES: [(&str, &str); 8] = [
+pub const PAGES: [(&str, &str); 9] = [
     ("General", "\u{E80F}"),
+    ("Languages", "\u{E774}"),
     ("Look", "\u{E771}"),
     ("Colors", "\u{E790}"),
     ("Letters", "\u{E8D2}"),
@@ -26,12 +28,15 @@ pub const PAGES: [(&str, &str); 8] = [
     ("Mouse", "\u{E962}"),
     ("About", "\u{E946}"),
 ];
-pub const LOOK: usize = 1;
-pub const COLORS: usize = 2;
-pub const LETTERS: usize = 3;
-pub const KEYS_PAGE: usize = 4;
-const VISIBILITY: usize = 5;
-pub const MOUSE: usize = 6;
+pub const LANGUAGES: usize = 1;
+pub const LOOK: usize = 2;
+pub const COLORS: usize = 3;
+pub const LETTERS: usize = 4;
+pub const KEYS_PAGE: usize = 5;
+const VISIBILITY: usize = 6;
+pub const MOUSE: usize = 7;
+/// How many search results are listed.
+const MAX_FOUND: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Id {
@@ -40,7 +45,18 @@ pub enum Id {
     Shortcut,
     Hold,
     Autostart,
-    Languages,
+    /// One of the languages in Windows.
+    Language(usize),
+    NoLanguage,
+    FindLanguage,
+    /// Adds this Windows layout.
+    AddLanguage(u32),
+    Known,
+    KnownAuto,
+    FindKnown,
+    UseKnown(u32),
+    KeyboardKind,
+    WindowsLanguages,
     Style,
     Theme,
     Glass,
@@ -98,11 +114,15 @@ pub enum Control {
         label: String,
     },
     Button(&'static str),
+    /// A button that shows the current value.
+    Value(String),
     Chips(Vec<(&'static str, bool)>),
     Shortcut(String),
     Info(String),
     /// One line of text that can be changed.
     Text(String),
+    /// A text field whose rows below it follow what is typed.
+    Search(String),
     /// Color presets to pick from, and which one is in use.
     Presets(Vec<Scheme>, usize),
     /// A color, and whether the picker below it is open.
@@ -129,11 +149,30 @@ pub struct Local {
     /// The picker's hue, saturation and value. Gray has no hue, so the color alone is not enough.
     pub hsv: [f32; 3],
     pub typing: Option<Typing>,
+    /// What was searched for on the Languages page.
+    pub search: String,
+    /// Looking for another layout for the known keys, with this search.
+    pub known_search: Option<String>,
 }
 
 impl Default for Local {
     fn default() -> Self {
-        Local { capturing: false, brush: KeyShow::Hidden, slot: None, hsv: [0.0; 3], typing: None }
+        Local {
+            capturing: false,
+            brush: KeyShow::Hidden,
+            slot: None,
+            hsv: [0.0; 3],
+            typing: None,
+            search: String::new(),
+            known_search: None,
+        }
+    }
+}
+
+impl Local {
+    /// The text in a search field, also while it is being typed.
+    fn searched<'a>(&'a self, id: Id, saved: &'a str) -> &'a str {
+        self.typing.as_ref().filter(|t| t.id == id).map_or(saved, |t| t.text.as_str())
     }
 }
 
@@ -143,8 +182,9 @@ pub struct UiCtx<'a> {
     pub gfx: &'a Gfx,
     pub settings: &'a Settings,
     pub layouts: &'a Layouts,
-    /// Name of the language being learned.
-    pub learning: &'a str,
+    pub catalog: &'a Catalog,
+    /// Name of the language being learned, if there is one.
+    pub learning: Option<&'a str>,
     pub main: &'a Layout,
     pub hint: &'a Layout,
     /// The small letters are the ones being learned.
@@ -193,10 +233,11 @@ fn scale_slider(value: f32, range: (f32, f32), normal: f32) -> Control {
 pub fn rows(page: usize, app: &UiCtx, local: &Local) -> Vec<Row> {
     match page {
         0 => general(app, local),
+        LANGUAGES => languages(app, local),
         LOOK => look(app.settings),
         COLORS => color_rows(app, local),
         LETTERS => letters(app),
-        KEYS_PAGE => keys(app.settings, local),
+        KEYS_PAGE => keys(app, local),
         VISIBILITY => visibility(app),
         MOUSE => mouse(app.settings),
         _ => about(app),
@@ -205,13 +246,6 @@ pub fn rows(page: usize, app: &UiCtx, local: &Local) -> Vec<Row> {
 
 fn general(app: &UiCtx, local: &Local) -> Vec<Row> {
     let s = app.settings;
-    let names = app.layouts.list.iter().map(|l| l.native_name.as_str()).collect::<Vec<_>>().join(", ");
-    let skipped = app.layouts.errors.join("; ");
-    let languages = if skipped.is_empty() { "Layouts you can learn.".into() } else { format!("Skipped: {skipped}") };
-    let follow = format!(
-        "Keep the keyboard up when you switch to another language. Large letters follow what you type; the small ones show {}.",
-        app.learning
-    );
     let shortcut = if app.hotkey_ok {
         "Turns the overlay on or off from anywhere."
     } else {
@@ -221,12 +255,93 @@ fn general(app: &UiCtx, local: &Local) -> Vec<Row> {
     let hold = "While held: drag the overlay to move it, pull an edge to resize, scroll to zoom.";
     vec![
         row(Id::Enabled, "Overlay", "Appears while you type.", Control::Toggle(s.enabled)),
-        row(Id::Follow, "Follow my language", &follow, Control::Toggle(s.follow)),
-        row(Id::Languages, "Languages", &languages, Control::Info(names)),
         row(Id::Shortcut, "Show or hide", shortcut, Control::Shortcut(keys)).group("Shortcuts"),
         row(Id::Hold, "Hold Ctrl + Alt to adjust", hold, Control::Toggle(s.hold_to_adjust)),
         row(Id::Autostart, "Start with Windows", "Starts quietly in the tray.", Control::Toggle(app.autostart)).group("Startup"),
     ]
+}
+
+/// A layout in a list of search results.
+fn found(id: Id, a: &Available, button: &'static str) -> Row {
+    let n = &a.names;
+    // Windows calls the main layout of a language just like the language.
+    let layout = if a.layout == n.english { String::new() } else { format!("{} layout", a.layout) };
+    let native = if n.native == n.english { "" } else { n.native.as_str() };
+    let help = [native, &layout].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  \u{00B7}  ");
+    row(id, &n.english, &help, Control::Button(button))
+}
+
+/// The rows below a search field.
+fn results(rows: &mut Vec<Row>, app: &UiCtx, text: &str, skip: impl Fn(&Available) -> bool, id: fn(u32) -> Id, button: &'static str) {
+    let all: Vec<&Available> = app.catalog.search(text).into_iter().filter(|a| !skip(a)).collect();
+    rows.extend(all.iter().take(MAX_FOUND).map(|a| found(id(a.klid), a, button)));
+    let more = match all.len() {
+        0 if text.trim().is_empty() => return,
+        0 => "Nothing found. Try the name in English or in the language itself.".into(),
+        n if n > MAX_FOUND => format!("And {} more. Keep typing to narrow it down.", n - MAX_FOUND),
+        _ => return,
+    };
+    rows.push(row(Id::NoLanguage, "", &more, Control::Info(String::new())));
+}
+
+/// The layout a row on the Languages page is about.
+pub fn layout_of(id: Id, app: &UiCtx) -> Option<Layout> {
+    let klid = match id {
+        Id::AddLanguage(klid) | Id::UseKnown(klid) => klid,
+        Id::Language(i) => u32::from_str_radix(app.layouts.languages.get(i)?.id.split(':').nth(1)?, 16).ok()?,
+        _ => return None,
+    };
+    app.layouts.layout_for(&Installed { handle: 0, lang: klid as u16, klid })
+}
+
+fn languages(app: &UiCtx, local: &Local) -> Vec<Row> {
+    let (s, l) = (app.settings, app.layouts);
+    let mut v = Vec::new();
+    for (i, language) in l.languages.iter().enumerate() {
+        let layout = if language.layout == language.name { String::new() } else { format!("  \u{00B7}  {} layout", language.layout) };
+        let help = format!("{}{layout}", language.native_name);
+        v.push(row(Id::Language(i), &language.name, &help, Control::Toggle(language.on)));
+    }
+    if v.is_empty() {
+        let help = "Find the language you want to type below. It is added to Windows too, so you can switch to it with Win + Space.";
+        v.push(row(Id::NoLanguage, "No second language yet", help, Control::Info(String::new())));
+    }
+    v[0].group = Some("Show the overlay when I type in");
+
+    let search = local.searched(Id::FindLanguage, &local.search);
+    let help = format!("Windows comes with {} keyboard layouts. Adding one also adds it to Windows.", app.catalog.all().len());
+    v.push(row(Id::FindLanguage, "Find a language", &help, Control::Search(search.into())).group("Add a language"));
+    let there = |a: &Available| a.klid == l.known_klid || l.languages.iter().any(|x| x.id.ends_with(&format!(":{:08x}", a.klid)));
+    results(&mut v, app, search, there, Id::AddLanguage, "Add");
+
+    let known = app.catalog.find(l.known_klid).map_or(l.known.name.clone(), |a| a.layout.clone());
+    let help = if s.known.is_empty() { "Taken from Windows. Click to choose another one." } else { "The layout you already know." };
+    v.push(row(Id::Known, "Printed on my keys", help, Control::Value(known)).group("My keyboard"));
+    if let Some(saved) = &local.known_search {
+        let search = local.searched(Id::FindKnown, saved);
+        v.push(row(Id::FindKnown, "Find a layout", "Such as French, UK or Dvorak.", Control::Search(search.into())));
+        results(&mut v, app, search, |a| a.klid == l.known_klid, Id::UseKnown, "Use");
+        if !s.known.is_empty() {
+            v.push(row(Id::KnownAuto, "Same as Windows", "The keyboard that Windows starts with.", Control::Button("Use")));
+        }
+    }
+    let kind = "European keyboards have a tall Enter, and one more key next to the left Shift.";
+    v.push(row(Id::KeyboardKind, "Shape", kind, Control::Choice(KeyboardKind::LABELS, s.keyboard.index())));
+
+    let follow = format!(
+        "Keep the keyboard up in every language. The large letters follow what you type, and the small ones show {}.",
+        app.learning.unwrap_or("the one you're learning")
+    );
+    let files = match l.errors.join("; ") {
+        e if e.is_empty() => "For a layout Windows doesn't have. The folder has an example to start from.".into(),
+        e => format!("Skipped: {e}"),
+    };
+    v.extend([
+        row(Id::Follow, "Follow my language", &follow, Control::Toggle(s.follow)).group("More"),
+        row(Id::WindowsLanguages, "Languages in Windows", "To remove one, or change the order.", Control::Button("Open")),
+        row(Id::LayoutsFolder, "Make your own layout", &files, Control::Button("Open folder")),
+    ]);
+    v
 }
 
 fn look(s: &Settings) -> Vec<Row> {
@@ -285,8 +400,8 @@ fn color_rows(app: &UiCtx, local: &Local) -> Vec<Row> {
     let scheme = current_scheme(s, app.light);
     let copy = if mine { "" } else { " Changing a color makes your own copy of this preset." };
     let slots = [
-        (format!("{} letters", app.learning), format!("The ones you're learning.{copy}")),
-        ("English letters".into(), "The ones you already know.".into()),
+        (format!("{} letters", app.learning.unwrap_or("New")), format!("The ones you're learning.{copy}")),
+        (format!("{} letters", app.layouts.known.name), "The ones you already know.".into()),
         ("Highlight".into(), "Pressed keys and the small marks.".into()),
         ("Background".into(), if s.style == Style::Panel { String::new() } else { "Only the Panel style has one.".into() }),
         ("Keys".into(), if s.style == Style::Letters { "The Letters only style has none.".into() } else { String::new() }),
@@ -318,11 +433,11 @@ fn letters(app: &UiCtx) -> Vec<Row> {
             Id::Hint,
             "Visibility",
             "Fade it out as you learn, then turn it off to test yourself.",
-            Control::Choice(Hint::LABELS, s.english_hint.index()),
+            Control::Choice(Hint::LABELS, s.hint.index()),
         )
         .group("Small letter"),
     ];
-    if s.english_hint != Hint::Off {
+    if s.hint != Hint::Off {
         v.extend([
             row(Id::SmallPlace, "Place", "", Control::Choice(LegendStyle::LABELS, s.legend_style.index())),
             row(Id::SmallSize, "Size", "", scale_slider(s.small_size, LETTER_RANGE, 1.0)),
@@ -337,20 +452,16 @@ fn letters(app: &UiCtx) -> Vec<Row> {
     v
 }
 
-type KeySet = (&'static str, fn(usize) -> bool);
+type KeySet = (&'static str, fn(usize, &Layouts) -> bool);
 /// Ready-made sets of visible keys.
 const QUICK_SETS: [KeySet; 3] = [
-    ("Every key", |_| true),
-    ("Letters and symbols", |i| KEYS[i].kind == Kind::Char),
-    ("Only letters", |i| layouts::is_letter(KEYS[i].us.0) || is_extra_letter(i)),
+    ("Every key", |_, _| true),
+    ("Letters and symbols", |i, _| KEYS[i].kind == Kind::Char),
+    ("Only letters", |i, l| std::iter::once(&l.known).chain(&l.list).any(|l| l.has_letter(i))),
 ];
 
-/// Keys that are symbols in English but letters in larger alphabets such as Russian.
-fn is_extra_letter(i: usize) -> bool {
-    matches!(KEYS[i].code, "BracketLeft" | "BracketRight" | "Semicolon" | "Quote" | "Comma" | "Period")
-}
-
-fn keys(s: &Settings, local: &Local) -> Vec<Row> {
+fn keys(app: &UiCtx, local: &Local) -> Vec<Row> {
+    let s = app.settings;
     let brush = match local.brush {
         KeyShow::Shown => "Clicked keys show again, with everything on them.",
         KeyShow::Big => "Clicked keys lose their small letter. Click again to undo.",
@@ -358,11 +469,11 @@ fn keys(s: &Settings, local: &Local) -> Vec<Row> {
         KeyShow::Hidden => "Clicked keys disappear. Click again to bring them back.",
     };
     let groups = GROUPS.iter().map(|(name, has)| {
-        let on = (0..KEY_COUNT).filter(|i| has(&KEYS[*i])).all(|i| key_visible(i, s));
+        let on = (0..KEY_COUNT).filter(|i| s.form.has(*i) && has(&KEYS[*i])).all(|i| key_visible(i, s));
         (*name, on)
     });
     let sets = QUICK_SETS.iter().map(|(name, has)| {
-        let on = (0..KEY_COUNT).all(|i| s.key_show(i) == if has(i) { KeyShow::Shown } else { KeyShow::Hidden });
+        let on = (0..KEY_COUNT).all(|i| s.key_show(i) == if has(i, app.layouts) { KeyShow::Shown } else { KeyShow::Hidden });
         (*name, on)
     });
     let sets = std::iter::once(("Normal", s.keys.is_empty())).chain(sets);
@@ -454,15 +565,14 @@ fn about(app: &UiCtx) -> Vec<Row> {
     };
     let auto = "New versions come from GitHub and install themselves while you are away from the keyboard, never during a game.";
     let private = "It only looks at which keys go down, to light them up. What you type is never stored or sent.";
-    let add = "Drop a layout file into this folder. Start from example.toml.txt.";
     vec![
-        row(Id::Version, "Kyyboard", "A calm keyboard overlay for learning a second layout.", version),
+        row(Id::Version, "Kyyboard", "Shows what your keys type in another language.", version),
         row(Id::Privacy, "Private", private, Control::Info(String::new())),
         row(Id::AutoUpdate, "Update by itself", auto, Control::Toggle(app.settings.auto_update)).group("Updates"),
         row(Id::Update, "New version", &news, button),
-        row(Id::LayoutsFolder, "Add a language", add, Control::Button("Open folder")).group("Files"),
-        row(Id::SettingsFolder, "Settings file", "Plain text. Quit Kyyboard before editing it.", Control::Button("Open folder")),
-        row(Id::ResetAll, "Reset settings", "Back to how it came. Your own color presets are kept.", Control::Button("Reset")),
+        row(Id::SettingsFolder, "Settings file", "Plain text. Quit Kyyboard before editing it.", Control::Button("Open folder"))
+            .group("Settings"),
+        row(Id::ResetAll, "Reset settings", "Back to how it came. Your languages and color presets are kept.", Control::Button("Reset")),
     ]
 }
 
@@ -527,6 +637,49 @@ pub fn act(app: &mut App, local: &mut Local, id: Id, a: Act) {
             return;
         }
         Id::Follow => s.follow = !s.follow,
+
+        Id::Language(i) => {
+            let Some(language) = app.layouts.languages.get(i) else { return };
+            let off = s.languages_off.get_or_insert_default();
+            if language.on {
+                off.push(language.id.clone());
+            } else {
+                off.retain(|id| *id != language.id);
+                // Show it in the preview right away.
+                s.learning = language.id.clone();
+            }
+        }
+        Id::FindLanguage => {
+            if let Act::Text(text) = a {
+                local.search = text.into();
+            }
+            return;
+        }
+        Id::AddLanguage(klid) => {
+            local.search.clear();
+            return app.add_language(klid);
+        }
+        Id::Known => {
+            local.known_search = if local.known_search.is_some() { None } else { Some(String::new()) };
+            return;
+        }
+        Id::FindKnown => {
+            if let Act::Text(text) = a {
+                local.known_search = Some(text.into());
+            }
+            return;
+        }
+        Id::UseKnown(klid) => {
+            local.known_search = None;
+            s.known = format!("{klid:08x}");
+        }
+        Id::KnownAuto => {
+            local.known_search = None;
+            s.known.clear();
+        }
+        Id::KeyboardKind => choose!(keyboard, KeyboardKind),
+        Id::WindowsLanguages => return platform::open_language_settings(),
+
         Id::Hold => s.hold_to_adjust = !s.hold_to_adjust,
 
         Id::Style => choose!(style, Style),
@@ -604,7 +757,7 @@ pub fn act(app: &mut App, local: &mut Local, id: Id, a: Act) {
         Id::Weight => choose!(letter_weight, Weight),
         Id::Font => choose!(letter_font, Font),
         Id::SmallPlace => choose!(legend_style, LegendStyle),
-        Id::Hint => choose!(english_hint, Hint),
+        Id::Hint => choose!(hint, Hint),
         Id::Tricky => s.tricky_dots = !s.tricky_dots,
         Id::Fingers => s.finger_zones = !s.finger_zones,
         Id::Home => s.home_markers = !s.home_markers,
@@ -615,7 +768,7 @@ pub fn act(app: &mut App, local: &mut Local, id: Id, a: Act) {
         }
         Id::Groups => {
             let Act::Pick(g) = a else { return };
-            let members: Vec<usize> = (0..KEY_COUNT).filter(|i| (GROUPS[g.min(GROUPS.len() - 1)].1)(&KEYS[*i])).collect();
+            let members: Vec<usize> = (0..KEY_COUNT).filter(|i| s.form.has(*i) && (GROUPS[g.min(GROUPS.len() - 1)].1)(&KEYS[*i])).collect();
             let hide = members.iter().all(|i| key_visible(*i, s));
             for i in members {
                 if hide {
@@ -632,7 +785,7 @@ pub fn act(app: &mut App, local: &mut Local, id: Id, a: Act) {
             let Some((_, has)) = set.checked_sub(1).and_then(|i| QUICK_SETS.get(i)) else {
                 return app.settings_changed(&old);
             };
-            (0..KEY_COUNT).for_each(|i| s.set_key_show(i, if has(i) { KeyShow::Shown } else { KeyShow::Hidden }));
+            (0..KEY_COUNT).for_each(|i| s.set_key_show(i, if has(i, &app.layouts) { KeyShow::Shown } else { KeyShow::Hidden }));
         }
 
         Id::Idle => choose!(idle, IdleMode),
@@ -664,18 +817,29 @@ pub fn act(app: &mut App, local: &mut Local, id: Id, a: Act) {
                 let _ = std::fs::create_dir_all(&dir);
                 let example = dir.join("example.toml.txt");
                 if !example.exists() {
-                    let _ = std::fs::write(&example, include_str!("../layouts/ru.toml"));
+                    let _ = std::fs::write(&example, layouts::EXAMPLE);
                 }
                 platform::open_path(&dir);
             }
             return;
         }
         Id::ResetAll => {
-            let my_colors = std::mem::take(&mut s.my_colors);
-            *s = Settings { enabled: s.enabled, auto_update: s.auto_update, ui_zoom: s.ui_zoom, my_colors, ..Settings::default() };
+            let before = std::mem::take(s);
+            *s = Settings {
+                enabled: before.enabled,
+                auto_update: before.auto_update,
+                ui_zoom: before.ui_zoom,
+                my_colors: before.my_colors,
+                known: before.known,
+                languages_off: before.languages_off,
+                learning: before.learning,
+                keyboard: before.keyboard,
+                form: before.form,
+                ..Settings::default()
+            };
             app.register_hotkey();
         }
-        Id::Shortcut | Id::Languages | Id::Privacy | Id::Version => return,
+        Id::Shortcut | Id::NoLanguage | Id::Privacy | Id::Version => return,
     }
     app.settings_changed(&old);
 }

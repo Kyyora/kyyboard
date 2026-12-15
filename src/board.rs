@@ -3,8 +3,8 @@
 //! Knows nothing about windows, so the overlay and the preview in settings share it.
 
 use crate::gfx::{Align, Canvas, Color, Face, Gfx, Rect, rgb};
-use crate::keyboard::{self, KEY_COUNT, KEYS, Kind, ROW_COUNT, ROW_STARTS, ROW_UNITS};
-use crate::layouts::{self, Layout};
+use crate::keyboard::{self, Form, KEY_COUNT, KEYS, Kind, ROW_COUNT, ROW_UNITS, places};
+use crate::layouts::{Layout, Mods, upper};
 use crate::settings::{Font, Hint, KeyShow, LegendStyle, Settings, Style, Weight};
 use crate::theme;
 
@@ -20,8 +20,7 @@ pub struct View<'a> {
     pub hint: &'a Layout,
     /// The large letters are the known language, the small ones the one being learned.
     pub swapped: bool,
-    pub shift: bool,
-    pub caps: bool,
+    pub mods: Mods,
     /// Modifier keys latched by mouse typing.
     pub latched: &'a [Kind],
     pub hover: Option<usize>,
@@ -38,13 +37,14 @@ pub struct Shape {
     /// Space between keys, and corner rounding, relative to the key height.
     gap: f32,
     round: f32,
+    form: Form,
     shown: [bool; KEY_COUNT],
 }
 
 impl Shape {
     pub fn new(s: &Settings) -> Shape {
         let shown = std::array::from_fn(|i| key_visible(i, s));
-        Shape { stretch: s.key_width, gap: s.spacing, round: s.roundness, shown }.or_everything()
+        Shape { stretch: s.key_width, gap: s.spacing, round: s.roundness, form: s.form, shown }.or_everything()
     }
 
     pub fn with_stretch(self, stretch: f32) -> Shape {
@@ -53,7 +53,7 @@ impl Shape {
 
     /// The same keyboard with room for the hidden keys too.
     pub fn with_every_key(self) -> Shape {
-        Shape { shown: [true; KEY_COUNT], ..self }
+        Shape { shown: std::array::from_fn(|i| self.form.has(i)), ..self }
     }
 
     fn or_everything(self) -> Shape {
@@ -61,21 +61,16 @@ impl Shape {
     }
 
     fn row_shown(&self, row: usize) -> bool {
-        self.shown[ROW_STARTS[row]..ROW_STARTS[row + 1]].contains(&true)
+        places(self.form).iter().zip(&self.shown).any(|(p, shown)| *shown && p.is_some_and(|p| p.row == row))
     }
 
     /// First and last column in use, in key widths. The panel hugs the keys that are shown.
     fn columns(&self) -> (f32, f32) {
         let (mut first, mut last) = (ROW_UNITS, 0.0f32);
-        for r in 0..ROW_COUNT {
-            let mut x = 0.0;
-            let row = ROW_STARTS[r]..ROW_STARTS[r + 1];
-            for (key, shown) in KEYS[row.clone()].iter().zip(&self.shown[row]) {
-                if *shown {
-                    first = first.min(x);
-                    last = last.max(x + key.width);
-                }
-                x += key.width;
+        for (place, _) in places(self.form).iter().zip(&self.shown).filter(|(_, shown)| **shown) {
+            if let Some(p) = place {
+                first = first.min(p.x);
+                last = last.max(p.x + p.width);
             }
         }
         (first, last)
@@ -104,6 +99,7 @@ pub struct Board {
     reach: f32,
     pub panel_radius: f32,
     pub panel: Rect,
+    /// Keys the keyboard doesn't have are empty.
     pub keys: Vec<Rect>,
 }
 
@@ -117,20 +113,23 @@ impl Board {
         let u = key_h.min(key_w);
         let (first, last) = shape.columns();
         let pitch = key_w + gap;
-        let mut keys = Vec::with_capacity(KEYS.len());
+        // Rows without visible keys take no room.
+        let mut rows = [0.0; ROW_COUNT];
         let mut ky = y + pad;
-        for r in 0..ROW_COUNT {
-            let mut kx = x + pad - first * pitch;
-            for key in &KEYS[ROW_STARTS[r]..ROW_STARTS[r + 1]] {
-                let next = kx + key.width * pitch;
-                let (left, right) = (kx.round(), (next - gap).round());
-                keys.push(Rect::new(left, ky, right - left, key_h));
-                kx = next;
-            }
+        for (r, top) in rows.iter_mut().enumerate() {
+            *top = ky;
             if shape.row_shown(r) {
                 ky += key_h + gap;
             }
         }
+        let keys = places(shape.form).map(|place| {
+            let Some(p) = place else { return Rect::default() };
+            let kx = x + pad + (p.x - first) * pitch;
+            let (left, right) = (kx.round(), (kx + p.width * pitch - gap).round());
+            let top = rows[if p.tall { p.row - 1 } else { p.row }];
+            Rect::new(left, top, right - left, rows[p.row] + key_h - top)
+        });
+        let keys = keys.to_vec();
         let panel = Rect::new(x, y, ((last - first) * pitch - gap + 2.0 * pad).round(), ky - gap + pad - y);
         Board { u, radius: u * shape.round, reach: (gap / 2.0).floor().max(1.0), panel_radius: u * shape.round * 1.5, panel, keys }
     }
@@ -219,12 +218,12 @@ impl Board {
         match key.kind {
             _ if s.key_show(i) == KeyShow::Blank => {}
             Kind::Char => self.draw_legends(c, gfx, i, p, s, v, pal),
-            Kind::Space => label(&v.main.native_name.to_uppercase()),
+            Kind::Space => label(&upper(&v.main.native_name)),
             Kind::Backspace | Kind::Enter | Kind::Shift => draw_icon(c, gfx, key.kind, r, u * 0.4, ink),
             Kind::Tab => label("Tab"),
             Kind::Caps => {
                 label("Caps");
-                if v.caps {
+                if v.mods.caps {
                     let d = u * 0.04;
                     c.circle(r.right() - u * 0.14 - d, r.y + u * 0.13 + d, d, pal.accent);
                 }
@@ -251,7 +250,7 @@ impl Board {
     #[allow(clippy::too_many_arguments)]
     fn draw_legends(&self, c: &Canvas, gfx: &Gfx, i: usize, p: f32, s: &Settings, v: &View, pal: &theme::Overlay) {
         let (r, u) = (self.keys[i], self.u);
-        let hint_alpha = match s.english_hint {
+        let hint_alpha = match s.hint {
             _ if s.key_show(i) == KeyShow::Big => 0.0,
             Hint::Clear => 0.78,
             Hint::Faint => 0.48,
@@ -266,16 +265,21 @@ impl Board {
             Weight::Bold => (regular + 300).min(900),
         };
         let small_face = if s.letter_font == Font::Segoe { Face::Text } else { Face::Letter(s.letter_font) };
+        // Some keys type several letters; those have to fit too.
+        let fit = |text: &str, size: f32, room: f32| match text.chars().count() {
+            0 | 1 => size,
+            _ => size * (room / gfx.measure(text, size, 400).max(1.0)).min(1.0),
+        };
         let draw_big = |text: &str, at: Rect, size: f32, regular: i32, color: Color| {
-            let font = (u * size * s.letter_size, weight(if bare { regular.max(600) } else { regular }));
+            let font = (fit(text, u * size * s.letter_size, r.w * 0.84), weight(if bare { regular.max(600) } else { regular }));
             letter(c, gfx, s, text, at, font, color, Align::Center, Face::Letter(s.letter_font));
         };
         let draw_small = |text: &str, at: Rect, size: f32, regular: i32, color: Color, align: Align| {
-            letter(c, gfx, s, text, at, (u * size * s.small_size, regular), color, align, small_face);
+            letter(c, gfx, s, text, at, (fit(text, u * size * s.small_size, r.w * 0.4), regular), color, align, small_face);
         };
 
-        let big = v.main.legend(i, v.shift, v.caps);
-        let small = v.hint.keycap(i, v.shift);
+        let big = v.main.legend(i, v.mods);
+        let small = v.hint.keycap(i, v.mods.shift);
         let same = big.to_uppercase() == small.to_uppercase();
         let (big_color, small_color) = if pal.by_language && v.swapped { (pal.hint, pal.primary) } else { (pal.primary, pal.hint) };
         let color = big_color.mix(pal.accent, p);
@@ -286,23 +290,24 @@ impl Board {
             match s.legend_style {
                 LegendStyle::Corner => {
                     let hr = Rect::new(r.x + u * 0.14, r.y + u * 0.05, r.w * 0.5, u * 0.3);
-                    draw_small(&small, hr, 0.21, 600, hint, Align::Left);
+                    draw_small(small, hr, 0.21, 600, hint, Align::Left);
                     draw_big(big, r, 0.44, 400, color);
                 }
                 LegendStyle::Subtitle if hint_alpha > 0.0 => {
                     draw_big(big, Rect::new(r.x, r.y - u * 0.12, r.w, r.h), 0.38, 400, color);
-                    draw_small(&small, Rect::new(r.x, r.y + u * 0.22, r.w, r.h), 0.2, 600, hint, Align::Center);
+                    draw_small(small, Rect::new(r.x, r.y + u * 0.22, r.w, r.h), 0.2, 600, hint, Align::Center);
                 }
                 LegendStyle::Subtitle => draw_big(big, r, 0.42, 400, color),
                 LegendStyle::Watermark => {
                     // Part of the background, so without the outline that other letters may get.
                     let size = u * (0.74 * s.small_size).min(0.95);
-                    c.text(gfx, &small, r, size, 700, hint.alpha(0.2), Align::Center, small_face);
+                    c.text(gfx, small, r, size, 700, hint.alpha(0.2), Align::Center, small_face);
                     draw_big(big, r, 0.44, 600, color);
                 }
             }
         }
-        if s.tricky_dots && !same && !layouts::is_letter(KEYS[i].us.0) {
+        let known = if v.swapped { v.main } else { v.hint };
+        if s.tricky_dots && !same && !big.is_empty() && !known.has_letter(i) {
             let d = u * 0.035;
             c.circle(r.right() - u * 0.14 - d, r.y + u * 0.13 + d, d, pal.tricky.alpha(0.8));
         }
@@ -316,7 +321,7 @@ impl Board {
 }
 
 pub fn key_visible(i: usize, s: &Settings) -> bool {
-    s.key_show(i) != KeyShow::Hidden
+    s.form.has(i) && s.key_show(i) != KeyShow::Hidden
 }
 
 /// Text on a key. Without keys behind them, letters get an outline to stay readable anywhere.
@@ -377,7 +382,8 @@ mod tests {
     fn the_board_has_the_size_its_shape_says() {
         let mut few = Settings::default();
         (0..KEY_COUNT).filter(|i| KEYS[*i].kind != Kind::Char || *i < 14).for_each(|i| few.set_key_show(i, KeyShow::Hidden));
-        for (s, rows) in [(Settings::default(), 5), (few, 3)] {
+        let european = Settings { form: Form { european: true, extra_slash: true }, ..Settings::default() };
+        for (s, rows) in [(Settings::default(), 5), (few, 3), (european, 5)] {
             for stretch in [0.7, 1.0, 1.8] {
                 let shape = Shape::new(&s).with_stretch(stretch);
                 let (w, h) = shape.size();

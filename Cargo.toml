@@ -1,12 +1,12 @@
 [package]
 name = "kyyboard"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A calm on-screen keyboard overlay that helps you learn and type a second keyboard layout on Windows."
+description = "A keyboard overlay for Windows that shows what your keys type in another language."
 license = "MIT"
 readme = "README.md"
-keywords = ["keyboard", "overlay", "layout", "russian", "windows"]
+keywords = ["keyboard", "overlay", "layout", "language", "windows"]
 categories = ["accessibility", "gui"]
 publish = false
 

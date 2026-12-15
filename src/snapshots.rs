@@ -11,13 +11,14 @@ use crate::board::{Shape, View};
 use crate::colors;
 use crate::gfx::Gfx;
 use crate::keyboard;
-use crate::layouts::{Layout, Layouts};
+use crate::layouts::{Layouts, Mods};
 use crate::overlay::{Circle, Overlay};
 use crate::pages::{self, UiCtx};
 use crate::settings::{CursorEffect, Font, Glass, KeyShow, LegendStyle, Settings, Style, Weight};
 use crate::theme;
 use crate::ui::SettingsWindow;
 use crate::update::Status;
+use crate::windows_keyboards::Catalog;
 
 /// Straight-alpha RGBA image.
 struct Image {
@@ -116,10 +117,9 @@ fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// English keys with Russian and a few more.
 fn layouts() -> Layouts {
-    let l = Layouts::load(None);
-    assert!(l.errors.is_empty(), "built-in layouts failed: {:?}", l.errors);
-    l
+    Layouts::sample(&[0x0409, 0x0419, 0x0408, 0x0407])
 }
 
 #[derive(Default)]
@@ -150,12 +150,20 @@ fn render_overlay(gfx: &Gfx, layouts: &Layouts, case: &Case, dpi: u32) -> Image 
         ov.hover = Some(i);
         dwell = Some(0.6);
     }
-    let us = Layout::us();
+    let us = &layouts.known;
     let press = ov.press_amounts();
-    let (main, hint) = if case.swapped { (&us, &layouts.list[0]) } else { (&layouts.list[0], &us) };
+    let (main, hint) = if case.swapped { (us, &layouts.list[0]) } else { (&layouts.list[0], us) };
     ov.set_see_through(1.0, case.circle);
-    let view =
-        View { main, hint, swapped: case.swapped, shift: case.shift, caps: false, latched: &[], hover: ov.hover, dwell, press: &press };
+    let view = View {
+        main,
+        hint,
+        swapped: case.swapped,
+        mods: Mods { shift: case.shift, ..Mods::default() },
+        latched: &[],
+        hover: ov.hover,
+        dwell,
+        press: &press,
+    };
     if case.editing {
         ov.editing = Some("Drag to move  ·  Pull an edge to resize  ·  Let go when done");
     }
@@ -227,6 +235,82 @@ fn overlay_renders_every_style() {
     }
 }
 
+/// A picture of a desktop with the overlay on it.
+fn on_desktop(overlay: &Overlay, w: i32, h: i32, light: bool) -> Image {
+    let p = overlay.picture();
+    let (left, top) = ((w - p.w) / 2, (h - p.h) / 2);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+            let bg = if light {
+                [214.0 - 20.0 * v, 224.0 - 14.0 * u, 240.0 - 8.0 * v]
+            } else {
+                [44.0 + 34.0 * u, 50.0 + 16.0 * v, 86.0 + 24.0 * v]
+            };
+            let inside = (left..left + p.w).contains(&x) && (top..top + p.h).contains(&y);
+            let px = if inside { p.pixels()[((y - top) * p.w + x - left) as usize].to_le_bytes() } else { [0; 4] };
+            let a = px[3] as f32 / 255.0;
+            let mix = |c: u8, b: f32| (c as f32 + b * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[mix(px[2], bg[0]), mix(px[1], bg[1]), mix(px[0], bg[2]), 255]);
+        }
+    }
+    Image { w, h, rgba }
+}
+
+/// Many scripts and keyboards. Some of these pictures are in the README.
+#[test]
+fn overlay_shows_all_kinds_of_languages() {
+    const US: u32 = 0x0409;
+    let gfx = Gfx::new().unwrap();
+    let altgr = Mods { altgr: true, ..Mods::default() };
+    let cases: [(&str, [u32; 2], Mods, bool, &str); 16] = [
+        ("greek", [US, 0x0408], Mods::default(), false, "Classic"),
+        ("ukrainian", [0x0407, 0x0422], Mods::default(), true, "Classic"),
+        ("korean", [US, 0x0412], Mods::default(), false, "Ocean"),
+        ("arabic", [US, 0x0401], Mods::default(), false, "Forest"),
+        ("hebrew", [US, 0x2040D], Mods::default(), false, "Amber"),
+        ("hindi", [US, 0x10439], Mods::default(), false, "Violet"),
+        ("thai", [US, 0x041E], Mods::default(), true, "Sky"),
+        ("georgian", [US, 0x10437], Mods::default(), false, "Rose"),
+        ("armenian", [0x040C, 0x2042B], Mods::default(), false, "Classic"),
+        ("bopomofo", [US, 0x0404], Mods::default(), false, "Classic"),
+        ("polish-altgr", [US, 0x0415], altgr, false, "Classic"),
+        ("german", [US, 0x0407], Mods::default(), false, "Classic"),
+        ("french-on-uk", [0x0809, 0x040C], Mods::default(), false, "Classic"),
+        ("russian-on-brazilian", [0x10416, 0x0419], Mods::default(), false, "Classic"),
+        ("dvorak", [US, 0x10409], Mods::default(), false, "Classic"),
+        ("english-for-russians", [0x0419, US], Mods::default(), false, "Classic"),
+    ];
+    let mut cases: Vec<_> = cases.map(|(name, klids, mods, light, colors)| (name, klids, mods, light, colors, Style::Panel)).into();
+    for (name, style) in [("style-panel", Style::Panel), ("style-keys", Style::Keys), ("style-letters", Style::Letters)] {
+        cases.push((name, [US, 0x0422], Mods::default(), false, "Amber", style));
+    }
+    for (name, klids, mods, light, colors, style) in cases {
+        let layouts = Layouts::sample(&klids);
+        let settings =
+            Settings { style, form: layouts.known.form(), colors: colors.into(), key_size: 52.0, key_width: 1.1, ..Settings::default() };
+        let pal = theme::Overlay::new(&settings, light, false);
+        let mut overlay = Overlay::offscreen(&gfx).unwrap();
+        overlay.set_scale(settings.key_size, &Shape::new(&settings), 144).unwrap();
+        let view = View {
+            main: &layouts.list[0],
+            hint: &layouts.known,
+            swapped: false,
+            mods,
+            latched: &[],
+            hover: None,
+            dwell: None,
+            press: &|_| 0.0,
+        };
+        overlay.render(&gfx, &settings, &view, &pal, None);
+        let p = overlay.picture();
+        let img = on_desktop(&overlay, p.w + 120, p.h + 100, light);
+        img.save(&format!("language-{name}"));
+        assert!(img.color_count() > 200, "{name} looks blank");
+    }
+}
+
 #[test]
 fn overlay_scales_with_dpi() {
     let gfx = Gfx::new().unwrap();
@@ -244,7 +328,7 @@ fn overlay_scales_with_dpi() {
 #[test]
 fn partial_redraw_matches_a_full_one() {
     let gfx = Gfx::new().unwrap();
-    let (layouts, us) = (layouts(), Layout::us());
+    let layouts = layouts();
     let render = |partial: bool, style: Style| {
         let settings = Settings { style, ..Settings::default() };
         let pal = theme::Overlay::new(&settings, false, true);
@@ -252,10 +336,9 @@ fn partial_redraw_matches_a_full_one() {
         ov.set_scale(50.0, &Shape::new(&settings).with_stretch(1.1), 96).unwrap();
         let view = |press| View {
             main: &layouts.list[0],
-            hint: &us,
+            hint: &layouts.known,
             swapped: false,
-            shift: false,
-            caps: false,
+            mods: Mods::default(),
             latched: &[],
             hover: None,
             dwell: None,
@@ -279,7 +362,8 @@ fn partial_redraw_matches_a_full_one() {
 #[test]
 fn settings_renders_every_page() {
     let gfx = Gfx::new().unwrap();
-    let (layouts, us) = (layouts(), Layout::us());
+    let layouts = layouts();
+    let catalog = Catalog::default();
     // A user's own preset, with the picker open, shows everything the Colors page can have.
     let mine = colors::Scheme { name: "My colors".into(), ..colors::built_in()[1].clone() };
     let mut own = Settings { colors: mine.name.clone(), my_colors: vec![mine], cursor_effect: CursorEffect::Circle, ..Settings::default() };
@@ -293,9 +377,10 @@ fn settings_renders_every_page() {
             gfx: &gfx,
             settings,
             layouts: &layouts,
-            learning: "Russian",
+            catalog: &catalog,
+            learning: Some("Russian"),
             main: &layouts.list[0],
-            hint: &us,
+            hint: &layouts.known,
             swapped: false,
             pal: &pal,
             light,
@@ -308,8 +393,12 @@ fn settings_renders_every_page() {
         for (size_name, size, zoom) in [("", SettingsWindow::TEST_SIZES[0], 1.3), ("-small", SettingsWindow::TEST_SIZES[1], 1.0)] {
             let mut win = SettingsWindow::offscreen(&gfx, light, size, zoom).unwrap();
             for page in 0..SettingsWindow::PAGE_COUNT {
-                for scroll in if name == "own" && page == pages::COLORS { vec![0.0, 300.0] } else { vec![0.0] } {
-                    let (w, h, px) = win.render_page(&cx, page, scroll, (name == "own").then_some(0));
+                for scroll in if name == "own" && matches!(page, pages::COLORS | pages::LANGUAGES) { vec![0.0, 300.0] } else { vec![0.0] } {
+                    let slot = (name == "own").then_some(0);
+                    if name == "own" {
+                        (win.local().search, win.local().known_search) = ("ar".into(), Some("dvorak".into()));
+                    }
+                    let (w, h, px) = win.render_page(&cx, page, scroll, slot);
                     let img = Image::opaque(w, h, &px);
                     img.save(&format!("settings-{name}{size_name}-{page}{}", if scroll > 0.0 { "-scrolled" } else { "" }));
                     assert!(img.color_count() > 40, "page {page} looks blank");
@@ -317,6 +406,37 @@ fn settings_renders_every_page() {
             }
         }
     }
+}
+
+#[test]
+fn pointing_at_a_language_shows_it() {
+    let gfx = Gfx::new().unwrap();
+    let (layouts, catalog, settings) = (layouts(), Catalog::default(), Settings::default());
+    let pal = theme::Overlay::new(&settings, false, false);
+    let cx = UiCtx {
+        gfx: &gfx,
+        settings: &settings,
+        layouts: &layouts,
+        catalog: &catalog,
+        learning: Some("Russian"),
+        main: &layouts.list[0],
+        hint: &layouts.known,
+        swapped: false,
+        pal: &pal,
+        light: false,
+        hotkey_ok: true,
+        shortcut: String::new(),
+        arranging: false,
+        autostart: true,
+        update: &Status::UpToDate,
+    };
+    let mut win = SettingsWindow::offscreen(&gfx, false, SettingsWindow::TEST_SIZES[0], 1.5).unwrap();
+    win.local().search = "geo".into();
+    let (.., before) = win.render_page(&cx, pages::LANGUAGES, 280.0, None);
+    win.point_at(&cx, pages::Id::AddLanguage(0x10437));
+    let (w, h, after) = win.render_page(&cx, pages::LANGUAGES, 280.0, None);
+    Image::opaque(w, h, &after).save("settings-languages");
+    assert!(before != after);
 }
 
 #[test]

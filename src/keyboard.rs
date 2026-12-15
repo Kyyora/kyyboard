@@ -1,4 +1,5 @@
-//! The physical keyboard: an ANSI (US) board described as rows of keys.
+//! The physical keyboard: an American board described as rows of keys, and how the
+//! European ones differ from it.
 //!
 //! Positions are named with W3C `code` names so layout files can refer to them.
 //! Widths are in key units (1.0 = one letter key); every row adds up to 15 units,
@@ -51,7 +52,7 @@ const fn sp(code: &'static str, scan: u16, width: f32, kind: Kind, finger: u8, o
 pub const ROW_COUNT: usize = 5;
 pub const ROW_UNITS: f32 = 15.0;
 
-pub const KEY_COUNT: usize = 61;
+pub const KEY_COUNT: usize = 63;
 pub static KEYS: [Key; KEY_COUNT] = [
     // Row 0
     ch("Backquote", 0x29, "`", "~", 0),
@@ -119,9 +120,77 @@ pub static KEYS: [Key; KEY_COUNT] = [
     sp("MetaRight", 0xE05C, 1.25, Kind::Win, 7, true),
     sp("ContextMenu", 0xE05D, 1.25, Kind::Menu, 7, true),
     sp("ControlRight", 0xE01D, 1.25, Kind::Ctrl, 7, true),
+    // Only on some keyboards: next to the left Shift, and next to the right one.
+    ch("IntlBackslash", 0x56, "\\", "|", 0),
+    ch("IntlRo", 0x73, "", "", 7),
 ];
+const EXTRA_BACKSLASH: usize = 61;
+const EXTRA_SLASH: usize = 62;
 
-/// First key index of each row, plus the end.
+/// Which keys a keyboard has. American keyboards (ANSI) have neither of these.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Form {
+    /// ISO: a tall Enter, and one more key next to a short left Shift.
+    pub european: bool,
+    /// Brazilian keyboards have one more next to the right Shift.
+    pub extra_slash: bool,
+}
+
+impl Form {
+    pub fn has(self, key: usize) -> bool {
+        match key {
+            EXTRA_BACKSLASH => self.european,
+            EXTRA_SLASH => self.extra_slash,
+            _ => true,
+        }
+    }
+}
+
+/// Where a key sits, in key units from the left edge.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Place {
+    pub row: usize,
+    pub x: f32,
+    pub width: f32,
+    /// It also fills the row above (the tall Enter).
+    pub tall: bool,
+}
+
+/// The places of all keys. `None` for the ones this keyboard doesn't have.
+pub fn places(form: Form) -> [Option<Place>; KEY_COUNT] {
+    let mut places = [None; KEY_COUNT];
+    for row in 0..ROW_COUNT {
+        let mut x = 0.0;
+        let mut put = |key: usize, width: f32, tall: bool| {
+            places[key] = Some(Place { row, x, width, tall });
+            x += width;
+        };
+        for (key, k) in KEYS.iter().enumerate().take(ROW_STARTS[row + 1]).skip(ROW_STARTS[row]) {
+            match k.code {
+                "Backslash" if form.european => {}
+                "Enter" if form.european => {
+                    put(key - ENTER_AFTER_BACKSLASH, 1.0, false);
+                    put(key, k.width - 1.0, true);
+                }
+                "ShiftLeft" if form.european => {
+                    put(key, k.width - 1.0, false);
+                    put(EXTRA_BACKSLASH, 1.0, false);
+                }
+                "ShiftRight" if form.extra_slash => {
+                    put(EXTRA_SLASH, 1.0, false);
+                    put(key, k.width - 1.0, false);
+                }
+                _ => put(key, k.width, false),
+            }
+        }
+    }
+    places
+}
+
+/// How many keys after Backslash Enter comes in `KEYS`.
+const ENTER_AFTER_BACKSLASH: usize = 13;
+
+/// First key index of each row, plus the end. The extra keys come after that.
 pub const ROW_STARTS: [usize; ROW_COUNT + 1] = [0, 14, 28, 41, 53, 61];
 
 type Group = (&'static str, fn(&Key) -> bool);
@@ -173,9 +242,20 @@ mod tests {
 
     #[test]
     fn rows_add_up_to_fifteen_units() {
-        for r in 0..ROW_COUNT {
-            let units: f32 = KEYS[ROW_STARTS[r]..ROW_STARTS[r + 1]].iter().map(|k| k.width).sum();
-            assert!((units - ROW_UNITS).abs() < 1e-4, "row {r} is {units} units");
+        for (european, extra_slash) in [(false, false), (true, false), (true, true)] {
+            let form = Form { european, extra_slash };
+            let places = places(form);
+            for (i, place) in places.iter().enumerate() {
+                assert_eq!(place.is_some(), form.has(i), "{}", KEYS[i].code);
+            }
+            for r in 0..ROW_COUNT {
+                let units: f32 = places.iter().flatten().filter(|p| p.row == r).map(|p| p.width).sum();
+                // The tall Enter is narrower than the space above it.
+                let expected = if european && r == 1 { ROW_UNITS - 1.5 } else { ROW_UNITS };
+                assert!((units - expected).abs() < 1e-4, "row {r} is {units} units");
+            }
+            let at = |code| places[index_of_code(code).unwrap()].unwrap();
+            assert_eq!((at("Enter").tall, at("Backslash").row), (european, if european { 2 } else { 1 }));
         }
     }
 

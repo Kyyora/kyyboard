@@ -9,15 +9,16 @@ use crate::cursor::{self, Reaction, Situation};
 use crate::gfx::{Gfx, Rect};
 use crate::input::{self, KeyEvent};
 use crate::keyboard::{self, KEYS, Kind};
-use crate::layouts::{Layout, Layouts};
+use crate::layouts::{Layout, Layouts, Mods};
 use crate::overlay::{self, Circle, Grip, Overlay};
-use crate::pages::UiCtx;
+use crate::pages::{self, UiCtx};
 use crate::platform::{self, Monitor};
-use crate::settings::{self, CursorEffect, Glass, IdleMode, MonitorMode, MouseTyping, Settings, Store, Style};
+use crate::settings::{self, CursorEffect, Glass, IdleMode, KeyboardKind, MonitorMode, MouseTyping, Settings, Store, Style};
 use crate::theme;
 use crate::tray::{self, Command, Tray};
 use crate::ui::SettingsWindow;
 use crate::update::Updater;
+use crate::windows_keyboards::{self as windows_keyboards, Catalog, Installed};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -68,6 +69,7 @@ const SC_ESC: u16 = 0x01;
 /// Left Alt only: the right one is AltGr on many layouts.
 const SC_ALT: u16 = 0x38;
 const SC_CTRL: [u16; 2] = [0x1D, 0xE01D];
+const SC_ALTGR: u16 = 0xE038;
 /// With one of these held, a key press is a shortcut rather than typing.
 const COMMAND_KEYS: [u16; 5] = [0x1D, 0xE01D, 0x38, 0xE05B, 0xE05C];
 
@@ -100,8 +102,10 @@ pub struct App {
     pub gfx: Gfx,
     pub store: Store,
     pub settings: Settings,
+    pub catalog: Catalog,
     pub layouts: Layouts,
-    us: Layout,
+    /// The keyboards that were switched on in Windows when last checked.
+    keyboards: Vec<isize>,
     pub main: HWND,
     overlay: Overlay,
     tray: Tray,
@@ -115,14 +119,14 @@ pub struct App {
     monitor: Monitor,
 
     held: Vec<u16>,
-    shift: bool,
-    caps: bool,
-    hkl: isize,
-    /// The layout for the language being typed, if there is one.
+    mods: Mods,
+    /// The Windows keyboard being typed with.
+    keyboard: isize,
+    /// Its place in `layouts.list`, if the overlay shows it.
     lang: Option<usize>,
-    /// The layout shown last: the one the user is learning.
+    /// The one shown last: the language the user is learning.
     learning: usize,
-    /// Windows' own layout for a language without one of ours.
+    /// What the keys type while that is a language the overlay doesn't show.
     typed: Option<Layout>,
     in_fullscreen: bool,
     poll_count: u32,
@@ -166,7 +170,7 @@ pub fn run(open_settings: bool) -> Result<()> {
 
         let (store, settings) = Store::open();
         let open_settings = open_settings || store.first_run;
-        let layouts = Layouts::load(settings::data_dir().map(|d| d.join("layouts")).as_deref());
+        let layouts = Layouts::new(settings::data_dir().map(|d| d.join("layouts")).as_deref());
         let mut app = App::new(main, store, settings, layouts)?;
         app.init();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -201,8 +205,9 @@ impl App {
             clear_pal: theme::Overlay::new(&settings, light, false),
             light,
             settings,
+            catalog: Catalog::default(),
             layouts,
-            us: Layout::us(),
+            keyboards: Vec::new(),
             main,
             tray: Tray::new(main),
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -210,9 +215,8 @@ impl App {
             settings_win: None,
             monitor: platform::primary_monitor(),
             held: Vec::with_capacity(8),
-            shift: false,
-            caps: input::caps_lock_on(),
-            hkl: 0,
+            mods: Mods { caps: input::caps_lock_on(), ..Mods::default() },
+            keyboard: 0,
             lang: None,
             learning: 0,
             typed: None,
@@ -255,6 +259,8 @@ impl App {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
+        self.first_languages();
+        self.refresh_languages();
         self.apply_theme();
         self.relayout();
         self.check_language();
@@ -286,6 +292,56 @@ impl App {
             let _ = DestroyWindow(self.overlay.hwnd);
             let _ = DestroyWindow(self.main);
         }
+    }
+
+    // ---------- languages ----------
+
+    /// The keyboards in Windows, the one it starts with first.
+    fn installed(&self) -> Vec<Installed> {
+        let mut keyboards: Vec<Installed> = self.keyboards.iter().map(|h| self.catalog.describe(*h)).collect();
+        let default = windows_keyboards::default_handle();
+        keyboards.sort_by_key(|k| Some(k.handle) != default);
+        keyboards
+    }
+
+    /// Decides which languages to show when the settings don't say yet.
+    fn first_languages(&mut self) {
+        self.keyboards = windows_keyboards::installed_handles();
+        if self.settings.languages_off.is_some() {
+            return;
+        }
+        // Versions before 0.3 only had Russian. Don't start showing up in other languages after an update.
+        const RUSSIAN: u16 = 0x0419;
+        let off = |k: &Installed| !self.store.first_run && k.lang != RUSSIAN;
+        self.settings.languages_off = Some(self.installed().iter().filter(|k| off(k)).map(Installed::id).collect());
+        self.schedule_save();
+    }
+
+    /// Works out the languages again after something changed in Windows or the settings.
+    fn refresh_languages(&mut self) {
+        self.layouts.refresh(&self.installed(), &self.catalog, &self.settings);
+        self.settings.form = match self.settings.keyboard {
+            KeyboardKind::Auto => self.layouts.known.form(),
+            KeyboardKind::American => keyboard::Form::default(),
+            KeyboardKind::European => keyboard::Form { european: true, ..self.layouts.known.form() },
+        };
+        self.learning = self.layouts.list.iter().position(|l| l.id == self.settings.learning).unwrap_or(0);
+        self.lang = self.layouts.for_handle(self.keyboard);
+        self.typed_layout();
+    }
+
+    /// Adds a language to Windows, and so to the overlay.
+    pub fn add_language(&mut self, klid: u32) {
+        if !windows_keyboards::install(klid) {
+            return platform::open_language_settings();
+        }
+        let old = self.settings.clone();
+        let id = Installed { handle: 0, lang: klid as u16, klid }.id();
+        self.settings.languages_off.get_or_insert_default().retain(|off| *off != id);
+        self.settings.learning = id;
+        self.keyboards = windows_keyboards::installed_handles();
+        self.refresh_languages();
+        self.settings_changed(&old);
     }
 
     // ---------- updates ----------
@@ -353,6 +409,10 @@ impl App {
     /// Call after changing `self.settings`; `old` is the previous value.
     pub fn settings_changed(&mut self, old: &Settings) {
         self.settings.normalize();
+        let languages = |s: &Settings| (s.known.clone(), s.languages_off.clone(), s.keyboard);
+        if languages(&self.settings) != languages(old) {
+            self.refresh_languages();
+        }
         let s = self.settings.clone();
         let looks = |s: &Settings| (s.theme, s.glass, s.style, s.scheme());
         let recolored = looks(&s) != looks(old);
@@ -441,12 +501,13 @@ impl App {
     }
 
     pub fn ui_ctx(&self) -> UiCtx<'_> {
-        let (main, hint) = legends(&self.layouts, &self.us, &self.typed, self.lang, self.learning, &self.settings);
+        let (main, hint) = legends(&self.layouts, &self.typed, self.lang, self.learning, &self.settings);
         UiCtx {
             gfx: &self.gfx,
             settings: &self.settings,
             layouts: &self.layouts,
-            learning: &self.layouts.list[self.learning].name,
+            catalog: &self.catalog,
+            learning: self.layouts.list.get(self.learning).map(|l| l.name.as_str()),
             main,
             hint,
             swapped: self.swapped(hint),
@@ -462,7 +523,7 @@ impl App {
 
     /// Whether the small letters are the ones being learned.
     fn swapped(&self, hint: &Layout) -> bool {
-        self.lang.is_none() && std::ptr::eq(hint, &self.layouts.list[self.learning])
+        self.lang.is_none() && self.layouts.list.get(self.learning).is_some_and(|l| std::ptr::eq(hint, l))
     }
 
     pub fn shortcut_label(&self) -> String {
@@ -658,13 +719,16 @@ impl App {
     /// Draws the overlay. With `keys`, only those keys.
     fn render_now(&mut self, keys: Option<&[usize]>) {
         let press = self.overlay.press_amounts();
-        let (main, hint) = legends(&self.layouts, &self.us, &self.typed, self.lang, self.learning, &self.settings);
+        let (main, hint) = legends(&self.layouts, &self.typed, self.lang, self.learning, &self.settings);
         let view = View {
             main,
             hint,
             swapped: self.swapped(hint),
-            shift: self.shift || self.latched.contains(&Kind::Shift),
-            caps: self.caps,
+            mods: Mods {
+                shift: self.mods.shift || self.latched.contains(&Kind::Shift),
+                altgr: self.mods.altgr && main.has_altgr(),
+                ..self.mods
+            },
             latched: &self.latched,
             hover: self.overlay.hover,
             dwell: self.dwell_progress(),
@@ -744,9 +808,9 @@ impl App {
         if ev.down && ev.scan == SC_ESC && self.arrange {
             self.end_arrange();
         }
-        let mut all = self.sync_shift();
+        let mut all = self.sync_mods();
         if ev.scan == 0x3A && ev.down {
-            self.caps = !self.caps;
+            self.mods.caps = !self.mods.caps;
             all = true;
         }
         let key = keyboard::index_of_scan(ev.scan);
@@ -754,7 +818,10 @@ impl App {
             self.overlay.press(i, ev.down);
         }
         if ev.down {
-            if key.is_some_and(|i| wakes(KEYS[i].kind)) && !self.held.iter().any(|s| COMMAND_KEYS.contains(s)) {
+            // AltGr types letters in many languages, and Windows adds a Ctrl press of its own to it.
+            let altgr = self.mods.altgr && self.lang.is_some_and(|i| self.layouts.list[i].has_altgr());
+            let command = !altgr && self.held.iter().any(|s| COMMAND_KEYS.contains(s));
+            if key.is_some_and(|i| wakes(KEYS[i].kind)) && !command {
                 self.activity();
             }
         } else {
@@ -772,10 +839,11 @@ impl App {
         }
     }
 
-    /// Updates the Shift state from the held keys. Returns whether it changed.
-    fn sync_shift(&mut self) -> bool {
+    /// Updates Shift and AltGr from the held keys. Returns whether they changed.
+    fn sync_mods(&mut self) -> bool {
         let shift = self.held.iter().any(|s| *s == 0x2A || *s == 0x36);
-        std::mem::replace(&mut self.shift, shift) != shift
+        let mods = Mods { shift, altgr: self.held.contains(&SC_ALTGR), ..self.mods };
+        std::mem::replace(&mut self.mods, mods) != mods
     }
 
     /// Ctrl + Alt, held alone for a moment, lets the mouse move and resize the overlay.
@@ -824,16 +892,20 @@ impl App {
     }
 
     fn check_language(&mut self) {
-        let Some((hkl, locale)) = platform::foreground_input_locale() else { return };
-        if hkl == self.hkl {
+        let Some(keyboard) = platform::foreground_keyboard() else { return };
+        if keyboard == self.keyboard {
             return;
         }
-        self.hkl = hkl;
-        self.lang = self.layouts.for_locale(&locale);
-        match self.lang {
-            Some(i) => self.learning = i,
-            None => self.typed = Some(platform::windows_layout(hkl, &locale)),
+        self.keyboard = keyboard;
+        self.lang = self.layouts.for_handle(keyboard);
+        if let Some(i) = self.lang {
+            self.learning = i;
+            if self.settings.learning != self.layouts.list[i].id {
+                self.settings.learning = self.layouts.list[i].id.clone();
+                self.schedule_save();
+            }
         }
+        self.typed_layout();
         if self.lang.is_some() || self.settings.follow {
             self.activity();
         } else {
@@ -842,12 +914,29 @@ impl App {
         self.redraw();
     }
 
+    /// Looks up what the keys type in a language the overlay doesn't show.
+    fn typed_layout(&mut self) {
+        self.typed = match self.lang {
+            None if self.keyboard != 0 => self.layouts.layout_for(&self.catalog.describe(self.keyboard)),
+            _ => None,
+        };
+    }
+
     fn on_poll(&mut self) {
         self.poll_count = self.poll_count.wrapping_add(1);
         self.check_language();
         // Full-screen checks ask the shell, so do them less often.
         if self.poll_count.is_multiple_of(4) {
             self.check_fullscreen();
+            // A language was added to Windows or removed from it.
+            let keyboards = windows_keyboards::installed_handles();
+            if keyboards != self.keyboards {
+                self.keyboards = keyboards;
+                self.refresh_languages();
+                self.relayout();
+                self.update_visibility();
+                self.refresh_settings();
+            }
         }
         // Key releases can be missed (e.g. while the lock screen was up), so check now and then.
         if !self.held.is_empty() && (self.holding || self.poll_count.is_multiple_of(4)) {
@@ -859,7 +948,7 @@ impl App {
                         self.overlay.press(i, false);
                     }
                 }
-                self.sync_shift();
+                self.sync_mods();
                 self.watch_hold(false);
                 self.start_anim();
                 self.redraw();
@@ -907,7 +996,15 @@ impl App {
     pub fn open_settings(&mut self) {
         match &self.settings_win {
             Some(win) => win.focus(),
-            None => self.settings_win = SettingsWindow::create(&self.gfx, self.light, self.settings.ui_zoom).ok(),
+            None => {
+                self.settings_win = SettingsWindow::create(&self.gfx, self.light, self.settings.ui_zoom).ok();
+                // Without a second language there is nothing to show yet, so start there.
+                if self.layouts.languages.is_empty()
+                    && let Some(win) = &mut self.settings_win
+                {
+                    win.go_to(pages::LANGUAGES);
+                }
+            }
         }
     }
 
@@ -1162,7 +1259,7 @@ impl App {
         let old = self.settings.clone();
         let step = if up { 1.05 } else { 1.0 / 1.05 };
         let s = &mut self.settings;
-        if self.shift {
+        if self.mods.shift {
             s.key_width *= step;
         } else {
             s.key_size = if up { (s.key_size * step).ceil() } else { (s.key_size * step).floor() };
@@ -1194,15 +1291,16 @@ impl App {
 /// The layouts to show: (large letters, which are what the keys type; small letters).
 fn legends<'a>(
     layouts: &'a Layouts,
-    us: &'a Layout,
     typed: &'a Option<Layout>,
     lang: Option<usize>,
     learning: usize,
     s: &Settings,
 ) -> (&'a Layout, &'a Layout) {
+    let known = &layouts.known;
+    let learned = |i: usize| layouts.list.get(i).unwrap_or(known);
     match (lang, typed) {
-        (None, Some(typed)) if s.follow => (typed, &layouts.list[learning]),
-        _ => (&layouts.list[lang.unwrap_or(learning)], us),
+        (None, Some(typed)) if s.follow => (typed, learned(learning)),
+        _ => (learned(lang.unwrap_or(learning)), known),
     }
 }
 

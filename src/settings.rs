@@ -1,7 +1,7 @@
 //! User settings, stored as TOML in `%APPDATA%\Kyyboard\settings.toml`.
 
 use crate::colors::{CLASSIC, Scheme};
-use crate::keyboard::{self, KEYS, Kind};
+use crate::keyboard::{self, Form, KEYS, Kind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ choice!(KeyShow { Shown => "Everything", Big => "Large letter only", Blank => "N
 choice!(CursorEffect { Off => "Nothing", Circle => "See-through circle", Fade => "Fade", Move => "Move away" } default Off);
 choice!(LegendStyle { Corner => "In the corner", Subtitle => "Below", Watermark => "Behind" } default Corner);
 choice!(Hint { Clear => "Clear", Faint => "Faint", Off => "Off" } default Faint);
+choice!(KeyboardKind { Auto => "Automatic", American => "American", European => "European" } default Auto);
 choice!(IdleMode { Ghost => "Fade", Hide => "Hide", Stay => "Stay" } default Ghost);
 choice!(MonitorMode { Primary => "Main screen", Active => "Where I work" } default Primary);
 choice!(MouseTyping { Off => "Off", Click => "Click", Hover => "Hover" } default Off);
@@ -62,6 +63,16 @@ pub struct Settings {
     /// Keep showing in languages without a layout of their own: large letters follow the
     /// typed language, small ones show the language being learned.
     pub follow: bool,
+    /// The Windows layout printed on the user's keys, such as "00000407". Empty: the one Windows starts with.
+    pub known: String,
+    /// Languages the overlay doesn't show up for. Missing in files from before 0.3.
+    pub languages_off: Option<Vec<String>>,
+    /// The language that was shown last.
+    pub learning: String,
+    pub keyboard: KeyboardKind,
+    /// The keys of the user's keyboard. Worked out from the two above, not saved.
+    #[serde(skip)]
+    pub form: Form,
     pub hotkey: Hotkey,
     /// Holding Ctrl + Alt makes the overlay movable and resizable.
     pub hold_to_adjust: bool,
@@ -84,7 +95,9 @@ pub struct Settings {
     pub my_colors: Vec<Scheme>,
 
     pub legend_style: LegendStyle,
-    pub english_hint: Hint,
+    /// How clear the small letters are.
+    #[serde(alias = "english-hint")]
+    pub hint: Hint,
     /// Letter sizes relative to the normal ones.
     pub letter_size: f32,
     pub small_size: f32,
@@ -127,6 +140,11 @@ impl Default for Settings {
         Settings {
             enabled: true,
             follow: false,
+            known: String::new(),
+            languages_off: None,
+            learning: String::new(),
+            keyboard: KeyboardKind::default(),
+            form: Form::default(),
             hotkey: Hotkey::default(),
             hold_to_adjust: true,
             style: Style::default(),
@@ -140,7 +158,7 @@ impl Default for Settings {
             colors: CLASSIC.into(),
             my_colors: Vec::new(),
             legend_style: LegendStyle::default(),
-            english_hint: Hint::default(),
+            hint: Hint::default(),
             letter_size: 1.0,
             small_size: 1.0,
             letter_weight: Weight::default(),
@@ -325,5 +343,11 @@ mod tests {
         assert_eq!(s.key_size, KEY_SIZE_RANGE.1);
         assert_eq!(s.idle, IdleMode::Hide);
         assert!(s.enabled);
+    }
+
+    #[test]
+    fn settings_from_before_the_hint_was_renamed_still_work() {
+        let s: Settings = toml::from_str("english-hint = \"clear\"").unwrap();
+        assert_eq!((s.hint, s.languages_off), (Hint::Clear, None));
     }
 }

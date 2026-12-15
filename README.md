@@ -1,90 +1,116 @@
 # Kyyboard
 
-A calm on-screen keyboard overlay for Windows that helps you **learn and type a second keyboard layout** on a keyboard that only has English keycaps.
+**See what your keys type in another language.**
 
-Switch Windows to Russian and Kyyboard fades in at the bottom of the screen. It shows what every key types right now. Switch back to English and it fades away.
+Kyyboard is a small keyboard overlay for Windows. Switch to a language that isn't printed on your keycaps and it fades in, showing every letter next to the one you already know. Switch back and it fades away.
 
-- **Easy to read.** The letter a key types is large and centered. The English letter on your keycap is a small, faint hint in the corner, so your eyes always land on the right one.
-- **Follows Shift and Caps Lock.** The legends switch to capitals and symbols while you hold Shift.
-- **Marks tricky keys.** A small dot marks keys whose punctuation moved, such as `.` and `,` on Russian.
-- **Follows you between languages (optional).** Switch back to English and the keyboard can stay up, with English large and Russian small, so you keep learning while you type.
-- **Stays out of the way.** When you stop typing it dims to a faint ghost. It never takes focus, and clicks pass through it.
-- **Safe with games.** It reads key presses the way any app can (Raw Input). It never hooks, injects into or reads another program. In full-screen apps it hides when idle, or always if you prefer.
-- **Yours to change.** One panel, floating keys, or only the letters. Eight color presets, plus your own, with separate colors for the letters you are learning and the ones you know. Show, hide or blank every single key.
-- **Gets out of the way of the mouse (optional).** The keyboard can turn softly see-through around the pointer, fade, or hop to the other side of the screen.
-- **Light.** One small native executable with no runtime, no web view and no GPU device. It uses no CPU while idle.
-- **Mouse typing (optional).** Type by clicking keys, or by resting the pointer on them.
+![The overlay showing a Greek layout over a US keyboard](docs/overlay.png)
 
-Russian is built in. You can add other languages by dropping a small text file into a folder.
+[**Download for Windows**](../../releases/latest/download/kyyboard.exe) · Windows 10 and 11 · one file, nothing to install
 
-## Use
+## Any language, any keyboard
+
+Windows comes with more than 200 keyboard layouts, and Kyyboard reads all of them. Search for a language in the settings, look at its layout, and add it with one click.
+
+![Korean, Arabic, Ukrainian, Hindi, Georgian and Thai](docs/languages.png)
+
+- **Your own keycaps count too.** They can be German, French, Russian, Dvorak or anything else. You see those letters as the hints, and the overlay takes the shape of your keyboard, American or European.
+- **All the letters.** Hold Shift, Caps Lock or AltGr and the keys show what they type now, such as `ą` and `ł` in Polish.
+- **Several languages at once.** The overlay follows the one you are typing in.
+
+## Features
+
+- **Easy to read.** The letter a key types is large. The one printed on your keycap is small and faint, and you can fade it out as you learn.
+- **Stays out of the way.** It dims when you stop typing, never takes focus, and lets clicks through. It can also turn see-through around the mouse pointer, fade, or hop to the other side of the screen.
+- **Helps you learn.** Marks punctuation that moved, shows which finger goes where, and lets you blank keys to test yourself.
+- **Looks how you like.** Three styles, a set of color presets or your own colors, and control over every single key.
+- **Types with the mouse.** Click a key or rest the pointer on it.
+- **Light.** A native program of about 1 MB. No browser inside, and next to nothing to do while you aren't typing.
+
+![Two of the styles: floating keys, and only the letters](docs/styles.png)
+
+## How to use it
+
+Start `kyyboard.exe`. The settings open, and an icon appears next to the clock. Under **Languages**, turn on the ones you want or add a new one. Then switch languages with <kbd>Win</kbd> + <kbd>Space</kbd> and type.
 
 | | |
 |---|---|
-| Show or hide | `Ctrl` + `Alt` + `K` (you can change this in Settings) |
-| Settings | Click the tray icon, or start Kyyboard again |
-| Move and resize | Hold `Ctrl` + `Alt`: drag to move, pull an edge or corner to resize, scroll to zoom |
-| Zoom the settings window | `Ctrl` + scroll, or the buttons at the bottom left |
+| Show or hide the overlay | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>K</kbd>, or your own shortcut |
+| Move and resize it | Hold <kbd>Ctrl</kbd> + <kbd>Alt</kbd>, then drag it, pull an edge, or scroll |
+| Open the settings | Click the icon next to the clock |
 
-Kyyboard can start with Windows (Settings → General). When it does, it starts quietly in the tray.
+![The Languages page in the settings](docs/settings.png)
 
-## Install
+Windows may warn about an unknown publisher the first time, because the program isn't signed. Choose **More info**, then **Run anyway**.
 
-Download `kyyboard.exe` from the [Releases](../../releases) page and run it. No installer is needed. Windows may warn about an unknown publisher the first time; choose *More info* → *Run anyway*.
+## Good to know
 
-### Updates
+**Is it private?** Yes. Kyyboard sees which keys go down so it can light them up. What you type is never stored or sent. It only goes online to look for updates on GitHub, and you can turn that off.
 
-Kyyboard asks GitHub for a new version when it starts and once an hour. It downloads it, compares its checksum, tests that it runs on your PC, and restarts into it while you are away from the keyboard, never during a game. The old version and the download are deleted afterwards. You can turn this off, or check by hand, in Settings → About. This is the only time Kyyboard uses the internet.
+**Does it work with games?** It uses no hooks and never touches other programs. In full-screen apps it hides while you aren't typing, or always if you prefer. Games that run in exclusive full-screen mode don't let any overlay through, so use borderless mode there.
 
-Settings live in `%APPDATA%\Kyyboard\settings.toml`. To remove Kyyboard, turn off *Start with Windows*, quit it from the tray, and delete the exe and that folder.
+**How does it update?** It checks GitHub once an hour, tests the new version on your PC, and switches to it while you are away from the keyboard, never during a game. The old files are deleted. You can turn this off under **About**.
 
-## Add a language
+**How do I remove it?** Turn off **Start with Windows** in the settings, quit it from the icon next to the clock, and delete `kyyboard.exe` and the folder `%APPDATA%\Kyyboard`. Languages you added stay in Windows until you remove them in its language settings.
 
-Layouts are small [TOML](https://toml.io) files. Kyyboard → Settings → About → *Add a language* opens the layouts folder (`%APPDATA%\Kyyboard\layouts`) and puts an example there.
+**What about Chinese, Japanese and Korean?** Korean (Hangul) and Bopomofo work. Pinyin and romaji are typed with the Latin letters already on your keys. Other input methods need a layout file.
+
+<details>
+<summary><b>Make your own layout</b></summary>
+
+<br>
+
+For a layout Windows doesn't have, or an input method, you can write a small text file. **Languages → Make your own layout** opens the folder for them, with an example inside.
 
 ```toml
-name = "Russian"
-native-name = "Русский"
-language = "ru"            # matched against the Windows input language
+name = "Korean"
+native-name = "한국어"
+language = "ko"            # used when you type in this Windows language
 
 [keys]
-KeyQ = "й"                 # one letter: Shift gives its capital
-Digit2 = ["2", "\""]       # two values: [normal, with Shift]
+KeyH = "ㅗ"                # one letter
+KeyQ = ["ㅂ", "ㅃ"]        # normal, and with Shift
 ```
 
-Keys are named by where they sit on a US keyboard, using the standard [W3C key codes](https://www.w3.org/TR/uievents-code/#key-alphanumeric-writing-system) (`KeyA`, `Semicolon`, `BracketLeft`, ...). Keys you leave out type the same as on a US keyboard. See [`layouts/ru.toml`](layouts/ru.toml) for a complete example.
+Keys are named by where they sit on a US keyboard, using the [standard key codes](https://www.w3.org/TR/uievents-code/#key-alphanumeric-writing-system). Keys you leave out type the same as on a US keyboard. Restart Kyyboard to load a changed file. Useful for others too? [Send it in](../../pulls) and it can come with Kyyboard, like [`ko.toml`](layouts/ko.toml).
 
-## Build
+</details>
 
-You need [Rust](https://rustup.rs) and the Windows SDK (installed with Visual Studio Build Tools).
+## Building and contributing
+
+Bug reports, ideas and pull requests are welcome. If something is wrong with a language, say which one and which key in an [issue](../../issues).
+
+You need [Rust](https://rustup.rs) and the C++ build tools for Visual Studio.
 
 ```sh
-cargo build --release      # target/release/kyyboard.exe
-cargo test                 # logic tests plus off-screen rendering tests
+cargo build --release
+cargo test
 ```
 
-The rendering tests draw the overlay and the settings window in memory only. Window tests run on a separate hidden desktop, so nothing appears on your screen. To look at the results, set `KYYBOARD_SNAPSHOTS` to a folder and the images are saved there as PNGs.
+Tests draw into memory or on a hidden desktop, so nothing pops up while they run. Set `KYYBOARD_SNAPSHOTS` to a folder to get the pictures. Every push to `main` that passes is released automatically.
 
-Every push to `main` that passes the tests is published as a new version by GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)). Only the newest five releases are kept. Copies you build yourself don't update themselves.
+<details>
+<summary><b>Where things are in the code</b></summary>
 
-### Layout of the code
+<br>
 
 | File | What it does |
 |---|---|
-| `src/app.rs` | The app: state, timers, what is visible when |
-| `src/board.rs` | Draws the keyboard: key positions and letters |
+| `src/app.rs` | The app: state, timers, and what is visible when |
+| `src/windows_keyboards.rs` | Reads the keyboard layouts that come with Windows |
+| `src/layouts.rs`, `layouts/` | What each key types, and layout files |
+| `src/keyboard.rs` | The physical keys and where they sit |
+| `src/board.rs` | Draws the keyboard |
 | `src/overlay.rs` | The overlay window: placing, resizing, fading |
 | `src/cursor.rs` | Getting out of the way of the mouse pointer |
-| `src/pages.rs` | What is on each settings page. Each setting is one row plus one match arm |
-| `src/ui.rs` | Draws the settings window and handles its input |
+| `src/pages.rs`, `src/ui.rs` | The settings: what is on each page, and how it is drawn |
 | `src/settings.rs` | Settings and how they are saved |
-| `src/layouts.rs`, `layouts/` | Language layouts |
-| `src/keyboard.rs` | The list of physical keys |
-| `src/input.rs` | Reading key presses (Raw Input) and mouse typing |
-| `src/gfx.rs` | Drawing helpers |
-| `src/theme.rs`, `src/colors.rs` | Colors, and the color presets |
-| `src/update.rs` | Updating itself and cleaning up after it |
-| `src/platform.rs`, `src/tray.rs` | Windows details: monitors, input language, tray icon, autostart |
+| `src/input.rs` | Reading key presses (Raw Input) and typing with the mouse |
+| `src/gfx.rs`, `src/theme.rs`, `src/colors.rs` | Drawing helpers, colors and presets |
+| `src/update.rs` | Updating itself and cleaning up afterwards |
+| `src/platform.rs`, `src/tray.rs` | Windows details: monitors, startup, the tray icon |
+
+</details>
 
 ## License
 

@@ -1,0 +1,44 @@
+# Korean (두벌식), as typed with Microsoft's Korean input method.
+#
+# A layout file says which character each key types. Keys are named by where they sit
+# on a US keyboard, with the standard W3C names: KeyQ, Semicolon, Digit2, ...
+#
+#   KeyH = "ㅗ"             one letter: if it has a capital, Shift types that
+#   KeyQ = ["ㅂ", "ㅃ"]     two values: [normal, with Shift]
+#
+# Keys that are left out type the same as on a US keyboard.
+# `language` says when the file is used: "ko" for all Korean, "zh-TW" for one country.
+
+name = "Korean"
+native-name = "한국어"
+language = "ko"
+
+[keys]
+KeyQ = ["ㅂ", "ㅃ"]
+KeyW = ["ㅈ", "ㅉ"]
+KeyE = ["ㄷ", "ㄸ"]
+KeyR = ["ㄱ", "ㄲ"]
+KeyT = ["ㅅ", "ㅆ"]
+KeyY = "ㅛ"
+KeyU = "ㅕ"
+KeyI = "ㅑ"
+KeyO = ["ㅐ", "ㅒ"]
+KeyP = ["ㅔ", "ㅖ"]
+
+KeyA = "ㅁ"
+KeyS = "ㄴ"
+KeyD = "ㅇ"
+KeyF = "ㄹ"
+KeyG = "ㅎ"
+KeyH = "ㅗ"
+KeyJ = "ㅓ"
+KeyK = "ㅏ"
+KeyL = "ㅣ"
+
+KeyZ = "ㅋ"
+KeyX = "ㅌ"
+KeyC = "ㅊ"
+KeyV = "ㅍ"
+KeyB = "ㅠ"
+KeyN = "ㅜ"
+KeyM = "ㅡ"

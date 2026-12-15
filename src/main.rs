@@ -1,5 +1,5 @@
-//! Kyyboard: an on-screen keyboard overlay that shows a second keyboard layout
-//! (Russian by default) on top of the US keys you already know.
+//! Kyyboard: an on-screen keyboard overlay that shows what your keys type in another
+//! language, next to the letters you already know.
 
 #![windows_subsystem = "windows"]
 
@@ -19,6 +19,7 @@ mod theme;
 mod tray;
 mod ui;
 mod update;
+mod windows_keyboards;
 
 #[cfg(test)]
 mod snapshots;

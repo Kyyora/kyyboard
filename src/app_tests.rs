@@ -12,6 +12,10 @@ use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, 
 const CTRL: u16 = 0x1D;
 const ALT: u16 = 0x38;
 const K: u16 = 0x25;
+const US: isize = 0x0409;
+const RUSSIAN: isize = 0x0419;
+const GREEK: isize = 0x0408;
+const POLISH: isize = 0x0415;
 
 /// Runs a test with an app whose windows live on a hidden desktop.
 fn hidden(name: &'static str, test: impl FnOnce() + Send + 'static) {
@@ -24,7 +28,10 @@ fn hidden(name: &'static str, test: impl FnOnce() + Send + 'static) {
         let main = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
         // Timers are sent to `main`; give it the app's own window procedure.
         SetWindowLongPtrW(main, GWLP_WNDPROC, main_proc as *const () as isize);
-        let app = App::new(main, Store::in_memory(), settings, Layouts::load(None)).unwrap();
+        let mut app = App::new(main, Store::in_memory(), settings, Layouts::new(None)).unwrap();
+        // Pretend these are the keyboards in Windows, whatever this computer has.
+        app.keyboards = vec![US, RUSSIAN, GREEK, POLISH];
+        app.refresh_languages();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         with_app(|a| a.relayout());
         test();
@@ -135,8 +142,9 @@ fn shortcuts_do_not_wake_the_overlay() {
 fn following_the_language_keeps_the_overlay_and_swaps_the_letters() {
     hidden("Follow", || {
         app(|a| {
-            a.typed = Some(Layout::us());
-            a.lang = None;
+            a.keyboard = US;
+            a.refresh_languages();
+            assert!(a.lang.is_none() && a.typed.is_some());
         });
         key(K, true);
         assert!(!app(|a| a.overlay.shown), "off by default");
@@ -146,12 +154,12 @@ fn following_the_language_keeps_the_overlay_and_swaps_the_letters() {
         assert!(app(|a| a.overlay.shown));
         app(|a| {
             let cx = a.ui_ctx();
-            assert_eq!((cx.main.language.as_str(), cx.hint.language.as_str()), ("en", "ru"));
+            assert_eq!((cx.main.locale.as_str(), cx.hint.locale.as_str()), ("en-US", "ru-RU"));
         });
         app(|a| {
             a.lang = Some(0);
             let cx = a.ui_ctx();
-            assert_eq!((cx.main.language.as_str(), cx.hint.language.as_str()), ("ru", "en"));
+            assert_eq!((cx.main.locale.as_str(), cx.hint.locale.as_str()), ("ru-RU", "en-US"));
         });
     });
 }
@@ -291,6 +299,83 @@ fn open_page(page: usize) {
         a.settings_win.as_mut().unwrap().go_to(page);
     });
     pump(60);
+}
+
+#[test]
+fn languages_can_be_turned_off_and_the_known_keys_changed() {
+    hidden("Languages", || {
+        open_page(pages::LANGUAGES);
+        let shown = || app(|a| a.layouts.list.iter().map(|l| l.name.clone()).collect::<Vec<_>>());
+        assert_eq!(shown(), ["Russian", "Greek", "Polish"]);
+        click_control(Id::Language(0), 0);
+        assert_eq!(shown(), ["Greek", "Polish"]);
+        app(|a| {
+            a.keyboard = RUSSIAN;
+            a.refresh_languages();
+            assert_eq!(a.lang, None, "the overlay stays away in Russian now");
+        });
+        click_control(Id::Language(0), 0);
+        assert_eq!(shown().len(), 3);
+        assert!(app(|a| a.ui_ctx().main.name == "Russian"), "and is shown in the preview again");
+
+        // Results appear while typing. A German keyboard has one more key.
+        click_control(Id::Known, 0);
+        click_control(Id::FindKnown, 0);
+        for c in "german".chars() {
+            unsafe { SendMessageW(settings_hwnd(), WM_CHAR, Some(WPARAM(c as usize)), None) };
+        }
+        pump(40);
+        click_control(Id::UseKnown(0x0407), 0);
+        app(|a| {
+            assert_eq!((a.layouts.known.name.as_str(), a.settings.form.european), ("German", true));
+            assert_eq!(a.layouts.list[0].name, "English", "English is something to learn now");
+            let old = a.settings.clone();
+            a.settings.keyboard = KeyboardKind::American;
+            a.settings_changed(&old);
+            assert!(!a.settings.form.european);
+        });
+    });
+}
+
+#[test]
+fn altgr_shows_and_types_letters() {
+    const ALTGR: u16 = 0xE038;
+    hidden("AltGr", || {
+        app(|a| {
+            a.keyboard = POLISH;
+            a.refresh_languages();
+            a.lang = a.layouts.for_handle(POLISH);
+        });
+        // Windows reports AltGr as Ctrl and the right Alt.
+        key(CTRL, true);
+        key(ALTGR, true);
+        assert!(app(|a| a.mods.altgr && !a.overlay.shown));
+        key(K, true);
+        assert!(app(|a| a.overlay.shown), "typing with AltGr is typing");
+        key(K, false);
+        key(ALTGR, false);
+        key(CTRL, false);
+        assert!(!app(|a| a.mods.altgr));
+    });
+}
+
+#[test]
+fn without_a_second_language_everything_still_works() {
+    hidden("None", || {
+        app(|a| {
+            a.keyboards = vec![US];
+            a.keyboard = US;
+            a.refresh_languages();
+            a.open_settings();
+            a.toggle_enabled();
+            a.toggle_enabled();
+        });
+        pump(60);
+        assert!(painted());
+        assert!(app(|a| a.settings_win.as_ref().unwrap().spot_of(&a.ui_ctx(), Id::FindLanguage, 0).is_some()));
+        (0..pages::PAGES.len()).for_each(open_page);
+        key(K, true);
+    });
 }
 
 #[test]

@@ -12,6 +12,7 @@
 use crate::gfx::Gfx;
 use crate::layouts::Layouts;
 use crate::settings::{self, Settings};
+use crate::windows_keyboards;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -236,7 +237,10 @@ fn passes_self_test(exe: &Path) -> bool {
 /// and understanding the settings that are there.
 pub fn self_test() -> bool {
     let settings = settings::data_dir().and_then(|d| std::fs::read_to_string(d.join("settings.toml")).ok());
-    Gfx::new().is_ok() && Layouts::load(None).errors.is_empty() && settings.is_none_or(|text| toml::from_str::<Settings>(&text).is_ok())
+    Gfx::new().is_ok()
+        && Layouts::new(None).errors.is_empty()
+        && windows_keyboards::read(windows_keyboards::US).is_some()
+        && settings.is_none_or(|text| toml::from_str::<Settings>(&text).is_ok())
 }
 
 // ---------- download ----------

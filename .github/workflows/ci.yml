@@ -32,6 +32,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # These change the languages of the computer they run on, so they only run here.
+      - run: cargo test --locked -- --ignored --nocapture --test-threads=1 every_layout adding_a_language
 
   # Only uses GitHub's own tools and no shared cache, because people run what comes out.
   release:

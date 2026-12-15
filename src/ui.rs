@@ -9,7 +9,10 @@ use crate::colors::{Hex, Scheme};
 use crate::cursor;
 use crate::gfx::{Align, Canvas, Face, Gfx, Rect, rgb};
 use crate::keyboard::{self, KEYS, Kind};
-use crate::pages::{self, Act, COLORS, Control, Id, KEYS_PAGE, LETTERS, LOOK, Local, MOUSE, PAGES, Row, Typing, UiCtx, act, percent, rows};
+use crate::layouts::Mods;
+use crate::pages::{
+    self, Act, COLORS, Control, Id, KEYS_PAGE, LANGUAGES, LETTERS, LOOK, Local, MOUSE, PAGES, Row, Typing, UiCtx, act, percent, rows,
+};
 use crate::platform;
 use crate::settings::{CursorEffect, Hotkey, KeyShow, MouseTyping, ZOOM_RANGE};
 use crate::theme::Ui;
@@ -175,6 +178,15 @@ impl SettingsWindow {
         (self.canvas.w, self.canvas.h, self.canvas.pixels())
     }
 
+    /// Puts the pointer on a control. Used by tests.
+    #[cfg(test)]
+    pub fn point_at(&mut self, cx: &UiCtx, id: Id) {
+        self.hover = rows(self.page, cx, &self.local).iter().position(|r| r.id == id).map(|i| Hit::Control(i, 0));
+    }
+    #[cfg(test)]
+    pub fn local(&mut self) -> &mut Local {
+        &mut self.local
+    }
     #[cfg(test)]
     pub const PAGE_COUNT: usize = PAGES.len();
     #[cfg(test)]
@@ -259,7 +271,7 @@ impl SettingsWindow {
         self.canvas.text(gfx, PAGES[self.page].0, title, 24.0, 600, self.pal.text, Align::Left, Face::Display);
         let mut top = 66.0;
         self.preview = Rect::default();
-        if matches!(self.page, LOOK | COLORS | LETTERS | KEYS_PAGE | MOUSE) {
+        if matches!(self.page, LANGUAGES | LOOK | COLORS | LETTERS | KEYS_PAGE | MOUSE) {
             self.preview = self.paint_preview(app, Rect::new(left, top, width, vh * 0.36));
             top = self.preview.bottom() + 14.0;
         }
@@ -371,7 +383,7 @@ impl SettingsWindow {
         c.text(gfx, status, Rect::new(40.0, 50.0, 120.0, 18.0), 12.5, 400, pal.muted, Align::Left, Face::Text);
 
         for (i, (name, icon)) in PAGES.iter().enumerate() {
-            let r = Rect::new(12.0, 84.0 + i as f32 * 39.0, SIDEBAR - 20.0, 35.0);
+            let r = Rect::new(12.0, 82.0 + i as f32 * 37.0, SIDEBAR - 20.0, 34.0);
             let selected = i == self.page;
             if selected {
                 c.fill_rrect(r, 8.0, pal.selected);
@@ -424,12 +436,18 @@ impl SettingsWindow {
             Some(Hit::Key(i)) if picking => Some(i),
             _ => None,
         };
+        // Pointing at a language shows what it looks like, also before it is added.
+        let pointed = match self.hover {
+            Some(Hit::Control(i, _)) if self.page == LANGUAGES => {
+                rows(self.page, app, &self.local).get(i).and_then(|r| pages::layout_of(r.id, app))
+            }
+            _ => None,
+        };
         let view = View {
-            main: app.main,
-            hint: app.hint,
-            swapped: app.swapped,
-            shift: false,
-            caps: false,
+            main: pointed.as_ref().unwrap_or(app.main),
+            hint: if pointed.is_some() { &app.layouts.known } else { app.hint },
+            swapped: app.swapped && pointed.is_none(),
+            mods: Mods::default(),
             latched: &[],
             hover,
             dwell: None,
@@ -460,12 +478,12 @@ impl SettingsWindow {
         }
 
         if picking {
-            for (i, r) in board.keys.iter().enumerate() {
+            for (i, r) in board.keys.iter().enumerate().filter(|(i, _)| s.form.has(*i)) {
                 if !key_visible(i, s) {
                     let color = if hover == Some(i) { pal.text } else { pal.muted };
                     c.stroke_rrect(r.inset(1.0), 4.0, 1.0, color.alpha(0.45));
                     let (label, size) = match KEYS[i].kind {
-                        Kind::Char => (app.main.keycap(i, false), 0.34),
+                        Kind::Char => (app.main.keycap(i, false).to_string(), 0.34),
                         _ => (keyboard::group_name(i).into(), 0.2),
                     };
                     c.text(gfx, &label, *r, key * size, 400, color.alpha(0.6), Align::Center, Face::Text);
@@ -552,8 +570,9 @@ impl SettingsWindow {
                 ring(hit, 12.0);
                 hits.push((hit, Hit::Control(ri, 0)));
             }
-            Control::Button(_) | Control::Shortcut(_) => {
+            Control::Button(_) | Control::Value(_) | Control::Shortcut(_) => {
                 let (text, accent) = match &row.control {
+                    Control::Value(t) => (t.as_str(), false),
                     Control::Shortcut(t) => (t.as_str(), self.local.capturing),
                     Control::Button(l) => (*l, false),
                     _ => return,
@@ -579,9 +598,13 @@ impl SettingsWindow {
                 let r = Rect::new(area.x, mid - 10.0, area.w, 20.0);
                 c.text(gfx, text, r, 13.0, 400, pal.muted, Align::Right, Face::Text);
             }
-            Control::Text(value) => {
+            Control::Text(value) | Control::Search(value) => {
                 let r = Rect::new(area.x, mid - 16.0, area.w, 32.0);
                 field(r, value);
+                if value.is_empty() && typing.is_none() {
+                    let hint = Rect::new(r.x + 11.0, r.y, r.w - 22.0, r.h);
+                    c.text(gfx, "Type a name", hint, 13.5, 400, pal.faint, Align::Left, Face::Text);
+                }
                 ring(r, 7.0);
                 hits.push((r, Hit::Control(ri, 0)));
             }
@@ -671,8 +694,8 @@ impl SettingsWindow {
         let (learning, known) = if app.swapped { (app.hint, app.main) } else { (app.main, app.hint) };
         let sample = keyboard::index_of_code("KeyL").unwrap_or(0);
         let (a, b) = (Rect::new(key.x, key.y, 29.0, 31.0), Rect::new(key.x + 25.0, key.y, 21.0, 31.0));
-        c.text(gfx, &learning.keycap(sample, false), a, 19.0, 600, scheme.learning.color(1.0), Align::Center, Face::Text);
-        c.text(gfx, &known.keycap(sample, false), b, 12.5, 600, scheme.known.color(1.0), Align::Center, Face::Text);
+        c.text(gfx, learning.keycap(sample, false), a, 19.0, 600, scheme.learning.color(1.0), Align::Center, Face::Text);
+        c.text(gfx, known.keycap(sample, false), b, 12.5, 600, scheme.known.color(1.0), Align::Center, Face::Text);
     }
 
     // ---------- input ----------
@@ -703,7 +726,7 @@ impl SettingsWindow {
                     Control::Choice(..) | Control::Chips(_) | Control::Presets(..) => {
                         act(app, &mut self.local, r.id, Act::Pick(part));
                     }
-                    Control::Button(_) => act(app, &mut self.local, r.id, Act::Press),
+                    Control::Button(_) | Control::Value(_) => act(app, &mut self.local, r.id, Act::Press),
                     Control::Swatch(..) => {
                         act(app, &mut self.local, r.id, Act::Press);
                         self.reveal_picker(app);
@@ -716,7 +739,7 @@ impl SettingsWindow {
                             app.unregister_hotkey();
                         }
                     }
-                    Control::Text(value) => self.start_typing(r.id, value.clone()),
+                    Control::Text(value) | Control::Search(value) => self.start_typing(r.id, value.clone()),
                     Control::Picker(color) if part == 2 => self.start_typing(r.id, color.to_string()),
                     Control::Slider { default, .. } if double => act(app, &mut self.local, r.id, Act::Exact(*default)),
                     Control::Slider { .. } | Control::Picker(_) => {
@@ -931,9 +954,11 @@ impl SettingsWindow {
                 act(app, &mut self.local, r.id, Act::Step(1))
             }
             (Control::Toggle(_), VK_SPACE | VK_RETURN | VK_LEFT | VK_RIGHT) => act(app, &mut self.local, r.id, Act::Toggle),
-            (Control::Text(value), VK_RETURN) => self.start_typing(r.id, value.clone()),
+            (Control::Text(value) | Control::Search(value), VK_RETURN) => self.start_typing(r.id, value.clone()),
             (Control::Picker(color), VK_RETURN) => self.start_typing(r.id, color.to_string()),
-            (Control::Button(_) | Control::Swatch(..), VK_SPACE | VK_RETURN) => act(app, &mut self.local, r.id, Act::Press),
+            (Control::Button(_) | Control::Value(_) | Control::Swatch(..), VK_SPACE | VK_RETURN) => {
+                act(app, &mut self.local, r.id, Act::Press)
+            }
             (Control::Shortcut(_), VK_SPACE | VK_RETURN) => {
                 self.local.capturing = true;
                 app.unregister_hotkey();
@@ -1113,9 +1138,9 @@ fn control_width(gfx: &Gfx, control: &Control) -> f32 {
         Control::Choice(labels, _) => labels.iter().map(|l| segment_width(gfx, l)).sum::<f32>() + 6.0,
         Control::Slider { .. } => 270.0,
         Control::Button(l) => button(l),
-        Control::Shortcut(l) => button(l),
+        Control::Shortcut(l) | Control::Value(l) => button(l),
         Control::Info(t) => gfx.measure(t, 13.0, 400).ceil(),
-        Control::Text(_) => 200.0,
+        Control::Text(_) | Control::Search(_) => 200.0,
         Control::Swatch(..) => 140.0,
         Control::Chips(_) | Control::Presets(..) | Control::Picker(_) => 0.0,
     }
