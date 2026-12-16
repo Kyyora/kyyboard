@@ -997,7 +997,8 @@ impl SettingsWindow {
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_GETMINMAXINFO => {
                 let (w, h) = outer_size(MIN_SIZE, self.dpi, self.zoom);
-                unsafe { (*(lparam.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: w, y: h } };
+                let info = unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() }?;
+                info.ptMinTrackSize = POINT { x: w, y: h };
                 return Some(LRESULT(0));
             }
             WM_MOUSEMOVE => {
@@ -1096,8 +1097,8 @@ impl SettingsWindow {
                 self.invalidate();
             }
             WM_DPICHANGED => {
+                let r = unsafe { (lparam.0 as *const RECT).as_ref() }?;
                 self.dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
-                let r = unsafe { &*(lparam.0 as *const RECT) };
                 unsafe {
                     let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 }

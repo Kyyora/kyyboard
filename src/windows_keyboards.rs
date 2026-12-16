@@ -255,12 +255,16 @@ impl Drop for Library {
 /// What every key types in a layout, one entry per key in `KEYS`.
 pub fn read(klid: u32) -> Option<Vec<Legend>> {
     let file = text_value(klid, w!("Layout File"))?;
+    // Windows only lists names here. A path would be loaded from wherever it points.
+    if file.contains(['\\', '/', ':']) {
+        return None;
+    }
     unsafe {
         let library = Library(LoadLibraryExW(&HSTRING::from(file), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?);
         let descriptor = GetProcAddress(library.0, s!("KbdLayerDescriptor"))?;
         let descriptor: unsafe extern "system" fn() -> *const KeyboardTables = std::mem::transmute(descriptor);
         let tables = descriptor().as_ref()?;
-        let columns = Columns::new(tables.modifiers.as_ref()?);
+        let columns = Columns::new(tables.modifiers)?;
         let legend = |scan: u16| {
             if scan >= tables.scan_count as u16 || tables.scan_to_vk.is_null() {
                 return None;
@@ -275,10 +279,15 @@ pub fn read(klid: u32) -> Option<Vec<Legend>> {
 struct Columns([Option<u8>; 4]);
 
 impl Columns {
-    unsafe fn new(m: &Modifiers) -> Columns {
+    unsafe fn new(m: *const Modifiers) -> Option<Columns> {
+        if m.is_null() {
+            return None;
+        }
         unsafe {
+            // Longer than the structure says, so this can't go through a reference to it.
+            let table = &raw const (*m).columns as *const u8;
             let bit = |wanted: u16| {
-                let mut key = m.keys;
+                let mut key = (*m).keys;
                 while !key.is_null() && (*key).vk != 0 {
                     if (*key).vk as u16 == wanted {
                         return (*key).bits as u16;
@@ -289,10 +298,10 @@ impl Columns {
             };
             let (shift, altgr) = (bit(VK_SHIFT.0), bit(VK_CONTROL.0) | bit(VK_MENU.0));
             let column = |held: u16| {
-                let c = if held <= m.max { *m.columns.as_ptr().add(held as usize) } else { 0x0F };
+                let c = if held <= (*m).max { *table.add(held as usize) } else { 0x0F };
                 (c != 0x0F).then_some(c)
             };
-            Columns([column(0), column(shift), column(altgr), column(altgr | shift)])
+            Some(Columns([column(0), column(shift), column(altgr), column(altgr | shift)]))
         }
     }
 }
@@ -303,7 +312,7 @@ unsafe fn legend(tables: &KeyboardTables, columns: &Columns, vk: u8) -> Option<L
     }
     unsafe {
         let mut table = tables.chars;
-        while !(*table).rows.is_null() {
+        while !table.is_null() && !(*table).rows.is_null() && (*table).row_size > 0 {
             let (count, size) = ((*table).columns, (*table).row_size as usize);
             let mut row = (*table).rows;
             while *row != 0 {
@@ -311,7 +320,7 @@ unsafe fn legend(tables: &KeyboardTables, columns: &Columns, vk: u8) -> Option<L
                     // A row with dead keys is followed by one that says which ones.
                     let text = |row: *const u8, column: Option<u8>| -> String {
                         let Some(column) = column.filter(|c| *c < count) else { return String::new() };
-                        let at = |row: *const u8| *(row.add(2) as *const u16).add(column as usize);
+                        let at = |row: *const u8| (row.add(2) as *const u16).add(column as usize).read_unaligned();
                         match at(row) {
                             NONE => String::new(),
                             DEAD => printable(&[at(row.add(size))]),
@@ -346,10 +355,10 @@ unsafe fn legend(tables: &KeyboardTables, columns: &Columns, vk: u8) -> Option<L
 unsafe fn ligature(tables: &KeyboardTables, vk: u8, column: u8) -> Vec<u16> {
     unsafe {
         let mut entry = tables.ligatures;
-        while !entry.is_null() && *entry != 0 {
-            if *entry == vk && *(entry.add(2) as *const u16) == column as u16 {
+        while !entry.is_null() && *entry != 0 && tables.ligature_size > 0 {
+            if *entry == vk && (entry.add(2) as *const u16).read_unaligned() == column as u16 {
                 let units = entry.add(4) as *const u16;
-                return (0..tables.ligature_length as usize).map(|i| *units.add(i)).filter(|u| *u != NONE).collect();
+                return (0..tables.ligature_length as usize).map(|i| units.add(i).read_unaligned()).filter(|u| *u != NONE).collect();
             }
             entry = entry.add(tables.ligature_size as usize);
         }

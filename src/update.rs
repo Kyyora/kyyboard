@@ -50,18 +50,23 @@ pub enum Status {
     Failed(String),
 }
 
-type Outcome = Result<Option<String>, String>;
+/// The version and checksum of what was downloaded, if there was something newer.
+type Outcome = Result<Option<(String, String)>, String>;
 
 pub struct Updater {
     exe: PathBuf,
     pub status: Status,
+    /// Checksum of the version that is ready.
+    sha256: String,
     result: Option<Receiver<Outcome>>,
 }
 
 impl Updater {
     pub fn new() -> Updater {
-        let status = if RELEASE.is_some() { Status::NotChecked } else { Status::Unreleased };
-        Updater { exe: std::env::current_exe().unwrap_or_default(), status, result: None }
+        let exe = std::env::current_exe().unwrap_or_default();
+        let updates = RELEASE.is_some() && exe.is_absolute();
+        let status = if updates { Status::NotChecked } else { Status::Unreleased };
+        Updater { exe, status, sha256: String::new(), result: None }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -90,7 +95,10 @@ impl Updater {
         let Some(outcome) = self.result.as_ref().and_then(|r| r.try_recv().ok()) else { return };
         self.result = None;
         self.status = match outcome {
-            Ok(Some(version)) => Status::Ready(version),
+            Ok(Some((version, sha256))) => {
+                self.sha256 = sha256;
+                Status::Ready(version)
+            }
             Ok(None) => Status::UpToDate,
             Err(e) => Status::Failed(e),
         };
@@ -102,7 +110,7 @@ impl Updater {
         if !self.is_ready() {
             return false;
         }
-        let result = swap(&self.exe).and_then(|_| {
+        let result = unchanged(&self.exe, &self.sha256).and_then(|_| swap(&self.exe)).and_then(|_| {
             if start && let Err(e) = std::process::Command::new(&self.exe).arg(UPDATED).spawn() {
                 swap_back(&self.exe);
                 return Err(format!("The new version didn't start ({e})."));
@@ -153,6 +161,16 @@ fn remove_leftovers(exe: &Path, data: Option<&Path>) {
     }
 }
 
+/// It can take hours until the new version gets its turn, so make sure it is still the same file.
+fn unchanged(exe: &Path, expected: &str) -> Result<(), String> {
+    let new = sibling(exe, "new");
+    if std::fs::read(&new).ok().and_then(|data| sha256(&data)).is_some_and(|found| found == expected) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&new);
+    Err("The downloaded version was changed or removed, so it was not installed.".into())
+}
+
 fn swap(exe: &Path) -> Result<(), String> {
     let (new, old) = (sibling(exe, "new"), sibling(exe, "old"));
     let failed = |e: std::io::Error| format!("The program file couldn't be replaced ({e}).");
@@ -182,12 +200,7 @@ fn numbers(version: &str) -> Option<[u32; 3]> {
 }
 
 /// Downloads the newest version next to `exe`, if it is newer than `current`.
-fn prepare(
-    exe: &Path,
-    current: &str,
-    fetch: impl Fn(&str) -> Result<Vec<u8>, String>,
-    works: impl Fn(&Path) -> bool,
-) -> Result<Option<String>, String> {
+fn prepare(exe: &Path, current: &str, fetch: impl Fn(&str) -> Result<Vec<u8>, String>, works: impl Fn(&Path) -> bool) -> Outcome {
     let text = String::from_utf8(fetch(&format!("{RELEASES}/latest/download/latest.toml"))?).map_err(|e| e.to_string())?;
     let latest: Latest = toml::from_str(&text).map_err(|_| "GitHub sent something unexpected.".to_string())?;
     let found = numbers(&latest.version).ok_or("GitHub sent something unexpected.")?;
@@ -197,9 +210,8 @@ fn prepare(
     let [a, b, c] = found;
     let version = format!("{a}.{b}.{c}");
     let program = fetch(&format!("{RELEASES}/download/v{version}/kyyboard.exe"))?;
-    if !sha256(&program).eq_ignore_ascii_case(latest.sha256.trim()) {
-        return Err("The download was damaged.".into());
-    }
+    let hash = sha256(&program).filter(|hash| hash.eq_ignore_ascii_case(latest.sha256.trim()));
+    let hash = hash.ok_or("The download was damaged.")?;
     let new = sibling(exe, "new");
     std::fs::write(&new, &program).map_err(|e| {
         let _ = std::fs::remove_file(&new);
@@ -209,13 +221,13 @@ fn prepare(
         let _ = std::fs::remove_file(&new);
         return Err(format!("Version {version} doesn't work on this PC, so it was skipped."));
     }
-    Ok(Some(version))
+    Ok(Some((version, hash)))
 }
 
-fn sha256(data: &[u8]) -> String {
+fn sha256(data: &[u8]) -> Option<String> {
     let mut hash = [0u8; 32];
     let ok = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) }.is_ok();
-    if ok { hash.iter().map(|b| format!("{b:02x}")).collect() } else { String::new() }
+    ok.then(|| hash.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn passes_self_test(exe: &Path) -> bool {
@@ -341,7 +353,7 @@ mod tests {
     fn github(version: &'static str, program: &'static str) -> impl Fn(&str) -> Result<Vec<u8>, String> {
         move |path| {
             if path.ends_with("/latest/download/latest.toml") {
-                Ok(format!("version = \"{version}\"\nsha256 = \"{}\"\n", sha256(b"two")).into_bytes())
+                Ok(format!("version = \"{version}\"\nsha256 = \"{}\"\n", sha256(b"two").unwrap()).into_bytes())
             } else if path.ends_with(&format!("/download/v{version}/kyyboard.exe")) {
                 Ok(program.into())
             } else {
@@ -354,10 +366,11 @@ mod tests {
     fn an_update_takes_over_and_leaves_nothing_behind() {
         let dir = Folder::new("swap");
         let exe = dir.exe();
-        assert_eq!(prepare(&exe, "0.2.9", github("0.2.10", "two"), |_| true), Ok(Some("0.2.10".into())));
+        let two = sha256(b"two").unwrap();
+        assert_eq!(prepare(&exe, "0.2.9", github("0.2.10", "two"), |_| true), Ok(Some(("0.2.10".into(), two.clone()))));
         assert_eq!(dir.files(), ["kyyboard-new.exe", "kyyboard.exe"]);
 
-        let mut updater = Updater { exe: exe.clone(), status: Status::Ready("0.2.10".into()), result: None };
+        let mut updater = Updater { exe: exe.clone(), status: Status::Ready("0.2.10".into()), sha256: two, result: None };
         assert!(updater.install(false));
         assert!(!updater.install(false), "installs only once");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "two");
@@ -393,8 +406,12 @@ mod tests {
     #[test]
     fn a_failed_swap_keeps_the_old_version() {
         let dir = Folder::new("failed");
-        let mut updater = Updater { exe: dir.exe(), status: Status::Ready("9.9.9".into()), result: None };
+        let mut updater = Updater { exe: dir.exe(), status: Status::Ready("9.9.9".into()), sha256: sha256(b"two").unwrap(), result: None };
         assert!(!updater.install(false), "there is no new version to install");
+        assert!(matches!(updater.status, Status::Failed(_)));
+        std::fs::write(sibling(&dir.exe(), "new"), "swapped by someone").unwrap();
+        updater.status = Status::Ready("9.9.9".into());
+        assert!(!updater.install(false), "the file is not the one that was checked");
         assert!(matches!(updater.status, Status::Failed(_)));
         assert_eq!(dir.files(), ["kyyboard.exe"]);
         assert_eq!(std::fs::read_to_string(dir.exe()).unwrap(), "one");
@@ -403,7 +420,7 @@ mod tests {
     #[test]
     fn this_version_passes_its_own_test() {
         assert!(Gfx::new().is_ok());
-        assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert!(numbers(VERSION).is_some());
     }
 

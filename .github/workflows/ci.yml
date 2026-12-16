@@ -5,9 +5,9 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "design/**", "LICENSE"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
-    paths-ignore: ["**.md", "design/**", "LICENSE"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   workflow_dispatch:
 
 # A newer push to a pull request cancels the run it replaces. Releases are never cut short.
@@ -26,9 +26,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install # version comes from rust-toolchain.toml
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -46,10 +46,8 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - run: rustup toolchain install
@@ -64,16 +62,24 @@ jobs:
       - name: Check that it starts, and describe it
         run: |
           mkdir out && cp target/release/kyyboard.exe out/
-          ./out/kyyboard.exe --self-test
+          # A fake system file next to it must be ignored, see build.rs.
+          echo fake > out/winhttp.dll
+          timeout 60 ./out/kyyboard.exe --self-test
+          rm out/winhttp.dll
           hash=$(sha256sum out/kyyboard.exe | cut -d' ' -f1)
           printf 'version = "%s"\nsha256 = "%s"\n' "$KYYBOARD_VERSION" "${hash#\\}" | tee out/latest.toml
 
+      # Only the last two steps may change the repo. Nothing that builds gets to see the token.
       - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "v$KYYBOARD_VERSION" out/kyyboard.exe out/latest.toml \
             --target "$GITHUB_SHA" --title "Kyyboard $KYYBOARD_VERSION" --generate-notes --latest
 
       - name: Remove all but the newest 5 releases
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release list --limit 100 --json tagName --jq '.[5:][].tagName' | tr -d '\r' |
             while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done

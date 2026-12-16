@@ -6,7 +6,9 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories,
+};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -204,7 +206,7 @@ pub fn set_dark_title_bar(hwnd: HWND, dark: bool) {
 /// Makes popup menus follow dark/light mode (undocumented uxtheme exports, Windows 10 1903+).
 pub fn set_menu_theme(dark: Option<bool>) {
     unsafe {
-        let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
         let set_mode = GetProcAddress(ux, PCSTR(135 as *const u8));
         let flush = GetProcAddress(ux, PCSTR(136 as *const u8));
         if let (Some(set_mode), Some(flush)) = (set_mode, flush) {
@@ -287,6 +289,14 @@ pub fn only_instance(name: PCWSTR, take_over: bool) -> bool {
             return true;
         }
         take_over && mutex.is_ok_and(|m| matches!(WaitForSingleObject(m, 20_000), WAIT_OBJECT_0 | WAIT_ABANDONED))
+    }
+}
+
+/// DLLs loaded while running come from System32 only. `build.rs` does the same for the ones
+/// Windows loads before the program starts.
+pub fn only_system_dlls() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
 }
 

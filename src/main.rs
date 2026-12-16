@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 use windows::core::w;
 
 fn main() {
+    platform::only_system_dlls();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |arg: &str| args.iter().any(|a| a == arg);
     if has(update::SELF_TEST) {

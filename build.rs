@@ -10,6 +10,10 @@ fn main() {
     let _ = writeln!(header, "#define VERSION_TEXT \"{version}\"");
     std::fs::write(format!("{out}/version.h"), header).expect("write version.h");
 
+    // Windows' own DLLs are only taken from System32, never from the folder the program is in.
+    // That is often Downloads, where anything could have been put next to it.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+
     println!("cargo:rerun-if-changed=assets/kyyboard.rc");
     println!("cargo:rerun-if-changed=assets/kyyboard.manifest");
     println!("cargo:rerun-if-changed=assets/kyyboard.ico");
