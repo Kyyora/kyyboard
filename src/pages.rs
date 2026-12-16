@@ -95,7 +95,6 @@ pub enum Id {
     HoverDelay,
     GameIdle,
     GameAlways,
-    Privacy,
     Version,
     AutoUpdate,
     Update,
@@ -563,16 +562,14 @@ fn about(app: &UiCtx) -> Vec<Row> {
         Status::Ready(version) => (format!("Version {version} is ready."), Control::Button("Restart now")),
         Status::Failed(why) => (why.clone(), Control::Button("Try again")),
     };
-    let auto = "New versions come from GitHub and install themselves while you are away from the keyboard, never during a game.";
-    let private = "It only looks at which keys go down, to light them up. What you type is never stored or sent.";
+    let auto = "Installs new versions while you're away from the keyboard.";
     vec![
         row(Id::Version, "Kyyboard", "Shows what your keys type in another language.", version),
-        row(Id::Privacy, "Private", private, Control::Info(String::new())),
         row(Id::AutoUpdate, "Update by itself", auto, Control::Toggle(app.settings.auto_update)).group("Updates"),
         row(Id::Update, "New version", &news, button),
         row(Id::SettingsFolder, "Settings file", "Plain text. Quit Kyyboard before editing it.", Control::Button("Open folder"))
             .group("Settings"),
-        row(Id::ResetAll, "Reset settings", "Back to how it came. Your languages and color presets are kept.", Control::Button("Reset")),
+        row(Id::ResetAll, "Reset settings", "Restores the defaults. Your languages and color presets are kept.", Control::Button("Reset")),
     ]
 }
 
@@ -839,7 +836,7 @@ pub fn act(app: &mut App, local: &mut Local, id: Id, a: Act) {
             };
             app.register_hotkey();
         }
-        Id::Shortcut | Id::NoLanguage | Id::Privacy | Id::Version => return,
+        Id::Shortcut | Id::NoLanguage | Id::Version => return,
     }
     app.settings_changed(&old);
 }
